@@ -18,9 +18,12 @@ struct MeetingListView: View {
                     activity: MeetingSidebarActivityPresentation(
                         isRecording: appState.isMeetingRecording(meeting.id),
                         isPostprocessing: appState.isMeetingMinutesActive(meeting.id)
+                            || appState.recordingRetranscriptionMeetingID == meeting.id
                             || appState.isMeetingAudioImporting(meeting.id),
                         isRecentlyCompleted: appState.recentlyCompletedMeetingIDs.contains(meeting.id)
                     ),
+                    hasMinutes: appState.meetingMinutesArtifacts[meeting.id] != nil,
+                    hasTranscript: !appState.segmentsByMeeting[meeting.id, default: []].isEmpty,
                     isMutationLocked: appState.isMeetingProtectedFromMutation(meeting.id)
                         || !appState.isPersistenceAvailable,
                     onSelect: { onSelectMeeting(meeting.id) },
@@ -66,6 +69,8 @@ private struct MeetingSidebarRow: View {
     let meeting: Meeting
     let isHighlighted: Bool
     let activity: MeetingSidebarActivityPresentation
+    let hasMinutes: Bool
+    let hasTranscript: Bool
     let isMutationLocked: Bool
     let onSelect: () -> Void
     let onArchive: () -> Void
@@ -92,6 +97,17 @@ private struct MeetingSidebarRow: View {
                         Text("·")
                         Text(meeting.status.displayName)
                             .lineLimit(1)
+                        if hasMinutes {
+                            Image(systemName: "doc.text.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                                .help("已生成会议纪要")
+                        } else if hasTranscript {
+                            Image(systemName: "text.bubble")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .help("已有转写记录")
+                        }
                     }
                     .font(AppTypography.meetingMetadata)
                     .foregroundStyle(.secondary)

@@ -265,7 +265,7 @@ struct RecordingReliabilityTests {
 
         #expect(state.segmentsByMeeting["first"]?.map(\.rawText) == ["第一场原始转写"])
         #expect(state.meetings.first(where: { $0.id == "first" })?.status == .done)
-        #expect(state.meetingMinutesArtifacts["first"]?.document.meetingID == "first")
+        #expect(state.meetingMinutesArtifacts["first"] == nil)
         #expect(state.segmentsByMeeting["second", default: []].isEmpty)
         #expect(state.meetingMinutesArtifacts["second"] == nil)
         #expect(state.activeRecordingMeetingID == "second")
@@ -282,8 +282,8 @@ struct RecordingReliabilityTests {
         #expect(try WAVAudioSegmentReader.durationMs(from: secondURL) == 1_000)
     }
 
-    @Test("minutes stay independent from the retired task pool", arguments: [true, false])
-    func minutesDoNotRequireTaskPool(manual: Bool) async throws {
+    @Test("manual minutes stay independent from the retired task pool")
+    func minutesDoNotRequireTaskPool() async throws {
         let fixture = try RecordingFixture()
         defer { fixture.remove() }
         try fixture.store.upsertSegment(TranscriptSegment(
@@ -294,19 +294,13 @@ struct RecordingReliabilityTests {
         let database = try Database(path: fixture.databaseURL.path)
         defer { database.close() }
         try database.execute("CREATE TRIGGER fail_task_sync BEFORE INSERT ON work_items BEGIN SELECT RAISE(ABORT, 'fixture sync disk failure'); END;")
-        if manual {
-            state.generateSelectedMeetingMinutes()
-            await waitUntil { !state.generatingMeetingMinutesIDs.contains("first") }
-        } else {
-            state.finalizeStoppedMeeting(meetingID: "first")
-            await state.waitForPostprocessing(meetingID: "first")
-        }
+        state.generateSelectedMeetingMinutes()
+        await state.waitForMeetingMinutesGeneration(meetingID: "first")
         #expect(state.meetingMinutesArtifacts["first"] != nil)
         #expect(state.meetings.first(where: { $0.id == "first" })?.status == .done)
         #expect(!state.statusMessage.contains("任务同步失败"))
         #expect(state.workItemSyncErrorsByMeeting["first"] == nil)
         #expect(try fixture.store.loadWorkItems().filter { $0.sourceMeetingID == "first" }.isEmpty)
-
     }
 
     private static var chunk: AudioChunk {

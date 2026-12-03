@@ -83,7 +83,7 @@ struct ModelSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if type == .agent {
-                Text("用于生成和继续整理会议纪要；理解图片笔记需要模型支持视觉。")
+                Text("默认不自动生成会议纪要；核对转写记录后手动点击即可生成或继续整理纪要，理解图片笔记需要模型支持视觉。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {

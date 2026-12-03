@@ -163,7 +163,7 @@ struct AppStateRecordingFinalizationTests {
         #expect(appState.selectedMeetingID == fixture.secondMeetingID)
     }
 
-    @Test("automatic minutes keep realtime transcript unchanged and preserve legacy speaker data")
+    @Test("stopping keeps existing transcript unchanged without automatic minutes and supports manual generation")
     func automaticMinutesUseRealtimeTranscriptWithoutRewritingIt() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ai-tingji-app-finalization-\(UUID().uuidString)", isDirectory: true)
@@ -235,6 +235,7 @@ struct AppStateRecordingFinalizationTests {
             )
         )
 
+        appState.selectedMeetingID = meetingID
         appState.finalizeStoppedMeeting(meetingID: meetingID)
         await appState.waitForPostprocessing(meetingID: meetingID)
 
@@ -242,19 +243,23 @@ struct AppStateRecordingFinalizationTests {
         #expect(appState.segmentsByMeeting[meetingID]?.first?.finalText == "我们讨论产品路线和交付风险")
         #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
         #expect(appState.meetings.first(where: { $0.id == meetingID })?.handoffStatus == .ignored)
-        #expect(appState.meetings.first(where: { $0.id == meetingID })?.title == "项目进展与后续安排")
-        #expect(appState.meetingMinutesArtifacts[meetingID]?.markdown.contains("## 五、后续行动项") == true)
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.title == "新会议 1")
+        #expect(appState.meetingMinutesArtifacts[meetingID] == nil)
         #expect(appState.diarizationRunsByMeeting[meetingID]?.map(\.id) == ["legacy-run"])
         #expect(appState.modelSources.contains(where: { $0.id == "legacy-voiceprint" }))
         #expect(!appState.modelSources.contains(where: { $0.id == VoiceprintModelMigration.bundledSidecarID }))
-        #expect(appState.recentlyCompletedMeetingIDs.contains(meetingID))
         #expect(!appState.isMeetingPostprocessing(meetingID))
 
-        appState.acknowledgeMeetingCompletion(meetingID)
-        #expect(!appState.recentlyCompletedMeetingIDs.contains(meetingID))
+        appState.generateSelectedMeetingMinutes()
+        await appState.waitForMeetingMinutesGeneration(meetingID: meetingID)
+
+        #expect(appState.segmentsByMeeting[meetingID]?.map(\.id) == [segmentID])
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.title == "项目进展与后续安排")
+        #expect(appState.meetingMinutesArtifacts[meetingID]?.markdown.contains("## 五、后续行动项") == true)
     }
 
-    @Test("interrupted automatic minutes generation resumes after app restart")
+    @Test("interrupted processing with existing transcript finishes cleanly on restart without auto-generating minutes")
     func interruptedMinutesGenerationResumes() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ai-tingji-app-recovery-\(UUID().uuidString)", isDirectory: true)
@@ -315,9 +320,8 @@ struct AppStateRecordingFinalizationTests {
 
         #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
         #expect(appState.meetings.first(where: { $0.id == meetingID })?.handoffStatus == .ignored)
-        #expect(appState.recentlyCompletedMeetingIDs.contains(meetingID))
         #expect(!appState.isMeetingPostprocessing(meetingID))
-        #expect(appState.meetingMinutesArtifacts[meetingID] != nil)
+        #expect(appState.meetingMinutesArtifacts[meetingID] == nil)
     }
 
     @Test("processing status without a postprocess marker is not auto-polished")
@@ -454,7 +458,7 @@ struct AppStateRecordingFinalizationTests {
         #expect(AppState.shouldAutomaticallyRetryASR(after: URLError(.cannotConnectToHost)))
     }
 
-    @Test("stopped recording transcribes full recording once then generates meeting minutes and title")
+    @Test("stopped recording transcribes full recording once without auto-generating minutes until requested")
     func stoppedRecordingTranscribesFullAudioOnceAndGeneratesMinutes() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ai-tingji-app-post-meeting-asr-\(UUID().uuidString)", isDirectory: true)
@@ -520,6 +524,7 @@ struct AppStateRecordingFinalizationTests {
             )
         )
 
+        appState.selectedMeetingID = meetingID
         appState.finalizeStoppedMeeting(meetingID: meetingID)
         await appState.waitForPostprocessing(meetingID: meetingID)
 
@@ -529,9 +534,16 @@ struct AppStateRecordingFinalizationTests {
         #expect(segments.map(\.startMs) == [0, 1_500])
         #expect(segments.map(\.endMs) == [1_500, 3_000])
         #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.title == "新会议 1")
+        #expect(appState.meetingMinutesArtifacts[meetingID] == nil)
+        #expect(appState.recentlyCompletedMeetingIDs.contains(meetingID))
+
+        appState.generateSelectedMeetingMinutes()
+        await appState.waitForMeetingMinutesGeneration(meetingID: meetingID)
+
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
         #expect(appState.meetings.first(where: { $0.id == meetingID })?.title == "项目进展与后续安排")
         #expect(appState.meetingMinutesArtifacts[meetingID] != nil)
-        #expect(appState.recentlyCompletedMeetingIDs.contains(meetingID))
     }
 
     @Test("stopped recording without ASR preserves audio and allows manual one-shot retranscription")
@@ -662,8 +674,8 @@ struct AppStateRecordingFinalizationTests {
         )
         appState.selectedMeetingID = meetingID
 
-        appState.finalizeStoppedMeeting(meetingID: meetingID)
-        await appState.waitForPostprocessing(meetingID: meetingID)
+        appState.generateSelectedMeetingMinutes()
+        await appState.waitForMeetingMinutesGeneration(meetingID: meetingID)
         let originalMinutes = try #require(appState.meetingMinutesArtifacts[meetingID])
 
         appState.retranscribeSelectedMeetingFromRecording()
@@ -749,7 +761,7 @@ struct AppStateRecordingFinalizationTests {
 
         #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
         #expect(appState.segmentsByMeeting[meetingID]?.map(\.finalText) == ["重启后恢复的一次性转写内容"])
-        #expect(appState.meetingMinutesArtifacts[meetingID] != nil)
+        #expect(appState.meetingMinutesArtifacts[meetingID] == nil)
     }
 }
 

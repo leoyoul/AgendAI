@@ -54,8 +54,8 @@ struct RecordingControlsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     Picker("采集来源", selection: $appState.selectedCaptureSource) {
                         ForEach(CaptureSource.recordingPickerSources, id: \.self) { source in
                             Text(source.displayName).tag(source)
@@ -104,100 +104,161 @@ struct RecordingControlsView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button {
-                        appState.startRecordingPreview()
-                    } label: {
-                        Label(control.primaryActionTitle, systemImage: control.primaryActionSystemImage)
-                    }
-                    .appPrimaryAction()
-                    .controlSize(.large)
-                    .disabled(
-                        !control.canStartOrResume
-                            || isAnotherMeetingRecording
-                            || isContentLocked
-                            || !appState.isPersistenceAvailable
-                            || appState.isCaptureTransitioning
-                    )
+                    if isCurrentRecording && control.state == .starting {
+                        Button {} label: {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("启动中…")
+                            }
+                        }
+                        .appPrimaryAction()
+                        .controlSize(.large)
+                        .disabled(true)
 
-                    if let meeting = appState.meetings.first(where: { $0.id == meetingID }),
-                       meeting.status == .draft,
-                       !meeting.isArchived,
-                       meeting.audioFilePath == nil,
-                       appState.segmentsByMeeting[meetingID, default: []].isEmpty,
-                       !appState.hasActiveAudioImport {
-                        Button(action: onImportAudio) {
-                            Label("导入录音", systemImage: "waveform.badge.plus")
+                        if control.canCancelStartup {
+                            Button("取消", systemImage: "xmark.circle") {
+                                appState.cancelRecordingStartup()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .help("取消本次启动，保留已有录音")
+                        }
+                    } else if isCurrentRecording && control.state == .recording {
+                        Button {
+                            appState.pauseRecordingPreview()
+                        } label: {
+                            Label("暂停", systemImage: "pause.circle")
                         }
                         .buttonStyle(.bordered)
-                        .disabled(!appState.isPersistenceAvailable || appState.hasActiveRecording)
-                    }
+                        .controlSize(.large)
+                        .disabled(
+                            !control.canPause
+                                || isContentLocked
+                                || !appState.isPersistenceAvailable
+                                || appState.isCaptureTransitioning
+                        )
 
-                    if isCurrentRecording && control.canCancelStartup {
-                        Button("取消", systemImage: "xmark.circle") {
-                            appState.cancelRecordingStartup()
-                        }
-                        .help("取消本次启动，保留已有录音")
-                    }
-
-                    Button {
-                        appState.pauseRecordingPreview()
-                    } label: {
-                        Label("暂停", systemImage: "pause.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(
-                        !isCurrentRecording
-                            || !control.canPause
-                            || isContentLocked
-                            || !appState.isPersistenceAvailable
-                            || appState.isCaptureTransitioning
-                    )
-
-                    Button {
-                        appState.stopRecordingPreview()
-                    } label: {
-                        Label("停止", systemImage: "stop.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .disabled(
-                        !isCurrentRecording
-                            || !control.canStop
-                            || isContentLocked
-                            || !appState.isPersistenceAvailable
-                            || appState.isCaptureTransitioning
-                    )
-
-                    Menu {
                         Button {
-                            appState.transcribeMockAudioWithDefaultASR()
+                            appState.stopRecordingPreview()
                         } label: {
-                            Label("模拟转写一次", systemImage: "text.badge.plus")
+                            Label("停止并转写", systemImage: "stop.circle.fill")
                         }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.large)
+                        .disabled(
+                            !control.canStop
+                                || isContentLocked
+                                || !appState.isPersistenceAvailable
+                                || appState.isCaptureTransitioning
+                        )
+                    } else if isCurrentRecording && control.state == .paused {
+                        Button {
+                            appState.startRecordingPreview()
+                        } label: {
+                            Label("继续录音", systemImage: control.primaryActionSystemImage)
+                        }
+                        .appPrimaryAction()
+                        .controlSize(.large)
+                        .disabled(
+                            !control.canStartOrResume
+                                || isContentLocked
+                                || !appState.isPersistenceAvailable
+                                || appState.isCaptureTransitioning
+                        )
+
+                        Button {
+                            appState.stopRecordingPreview()
+                        } label: {
+                            Label("停止并转写", systemImage: "stop.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.large)
+                        .disabled(
+                            !control.canStop
+                                || isContentLocked
+                                || !appState.isPersistenceAvailable
+                                || appState.isCaptureTransitioning
+                        )
+                    } else {
+                        Button {
+                            appState.startRecordingPreview()
+                        } label: {
+                            Label("开始录音", systemImage: control.primaryActionSystemImage)
+                        }
+                        .appPrimaryAction()
+                        .controlSize(.large)
+                        .disabled(
+                            !control.canStartOrResume
+                                || isAnotherMeetingRecording
+                                || isContentLocked
+                                || !appState.isPersistenceAvailable
+                                || appState.isCaptureTransitioning
+                        )
+
+                        if let meeting = appState.meetings.first(where: { $0.id == meetingID }),
+                           meeting.status == .draft,
+                           !meeting.isArchived,
+                           meeting.audioFilePath == nil,
+                           appState.segmentsByMeeting[meetingID, default: []].isEmpty,
+                           !appState.hasActiveAudioImport {
+                            Button(action: onImportAudio) {
+                                Label("导入录音", systemImage: "waveform.badge.plus")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .disabled(!appState.isPersistenceAvailable || appState.hasActiveRecording)
+                        }
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .accessibilityLabel("调试")
-                    .help("调试录音后的转写流程")
-                    .disabled(
-                        isContentLocked
-                            || appState.hasActiveRecording
-                            || !appState.isPersistenceAvailable
-                            || appState.isCaptureTransitioning
-                    )
 
                     Spacer()
+
+                    if !isCurrentRecording {
+                        Menu {
+                            Button {
+                                appState.transcribeMockAudioWithDefaultASR()
+                            } label: {
+                                Label("模拟转写一次", systemImage: "text.badge.plus")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .accessibilityLabel("调试")
+                        .help("调试录音后的转写流程")
+                        .disabled(
+                            isContentLocked
+                                || appState.hasActiveRecording
+                                || !appState.isPersistenceAvailable
+                                || appState.isCaptureTransitioning
+                        )
+                    }
                 }
             }
 
-            RecordingInputMeter()
-            DisclosureGroup("最近操作") {
-                Text(appState.statusMessage)
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if isCurrentRecording || !hasSavedRecording {
+                RecordingInputMeter()
             }
-            .font(.caption)
+
+            if !appState.statusMessage.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 1)
+                    Text(appState.statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            }
 
         }
         .panelStyle()

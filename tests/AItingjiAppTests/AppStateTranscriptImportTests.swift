@@ -6,7 +6,7 @@ import Testing
 @MainActor
 @Suite("AppState transcript import")
 struct AppStateTranscriptImportTests {
-    @Test("imported transcript enters minutes and AI analysis workflow")
+    @Test("imported transcript saves without automatic minutes and supports manual generation")
     func importEntersDownstreamWorkflow() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("tinglan-transcript-import-\(UUID().uuidString)", isDirectory: true)
@@ -57,6 +57,10 @@ struct AppStateTranscriptImportTests {
         #expect(appState.selectedMeetingID == meetingID)
         #expect(appState.selectedSegments.count == 1)
         #expect(appState.exportPreview.contains("张三"))
+        #expect(appState.selectedMeetingMinutesArtifact == nil)
+
+        appState.generateSelectedMeetingMinutes()
+        await appState.waitForMeetingMinutesGeneration(meetingID: meetingID)
         #expect(appState.selectedMeetingMinutesArtifact?.document.meetingID == meetingID)
 
         let snapshot = try store.loadSnapshot()
@@ -124,7 +128,8 @@ struct AppStateTranscriptImportTests {
             content: "张三：保留这条原始转写。",
             fileExtension: "txt"
         ))
-        await appState.waitForPostprocessing(meetingID: meetingID)
+        appState.generateSelectedMeetingMinutes()
+        await appState.waitForMeetingMinutesGeneration(meetingID: meetingID)
 
         let meeting = try #require(appState.meetings.first(where: { $0.id == meetingID }))
         #expect(meeting.status == .failed)

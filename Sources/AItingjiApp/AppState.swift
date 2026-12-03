@@ -487,22 +487,25 @@ final class AppState {
                     }
                 }
                 guard !Task.isCancelled, !meetings.first(where: { $0.id == meetingID })!.isArchived else { throw CancellationError() }
-                var meeting = meetings[meetingIndex]; if speakerFailed { meeting.diarizationStatus = .failed }
-                job.stage = .generatingMinutes; job.updatedAt = recordingDependencies.audioImportClock()
+                var meeting = meetings[meetingIndex]
+                if speakerFailed { meeting.diarizationStatus = .failed }
+                meeting.status = .done
+                meeting.minutesGenerationError = nil
+                job.stage = .completed; job.failedStage = nil; job.updatedAt = recordingDependencies.audioImportClock()
                 try commitAudioStage(meeting: meeting, job: job)
+                if selectedMeetingID == meetingID {
+                    refreshExportPreview()
+                    statusMessage = "音频导入与转写已完成，核对后可手动点击“生成会议纪要”。"
+                }
             }
             if job.stage == .generatingMinutes {
-                let existingArtifact = meetingMinutesArtifacts[meetingID]
-                let hasValidMinutes = existingArtifact.map { $0.document.meetingID == meetingID && !$0.markdown.isEmpty } ?? false
-                let succeeded: Bool
-                if hasValidMinutes { succeeded = true }
-                else { succeeded = await runPostprocess(meetingID: meetingID) }
-                try Task.checkCancellation()
+                // 兼容升级前停留在自动纪要阶段的导入任务：改为完成转写并等待用户手动生成纪要。
                 guard isCurrentAudioImport(meetingID, runID) else { return }
-                if succeeded {
-                    job.stage = .completed; job.failedStage = nil; job.updatedAt = recordingDependencies.audioImportClock()
-                    try commitAudioStage(meeting: meetings[meetingIndex], job: job)
-                } else { throw AudioImportPipelineFailure(stage: .generatingMinutes, message: "会议纪要生成失败") }
+                var meeting = meetings[meetingIndex]
+                meeting.status = .done
+                meeting.minutesGenerationError = nil
+                job.stage = .completed; job.failedStage = nil; job.updatedAt = recordingDependencies.audioImportClock()
+                try commitAudioStage(meeting: meeting, job: job)
             }
         } catch is CancellationError {
             // 用户取消时 cancelAudioImport 已经持久化 failed；重启恢复不会再次启动。
@@ -1142,7 +1145,12 @@ final class AppState {
     var isGeneratingSelectedMeetingMinutes: Bool {
         guard let selectedMeetingID else { return false }
         return generatingMeetingMinutesIDs.contains(selectedMeetingID)
-            || postprocessingMeetingIDs.contains(selectedMeetingID)
+    }
+
+    var isTranscribingSelectedMeeting: Bool {
+        guard let selectedMeetingID else { return false }
+        return postprocessingPhaseByMeeting[selectedMeetingID] == .transcribing
+            || recordingRetranscriptionMeetingID == selectedMeetingID
     }
 
     var hasEnabledMeetingMinutesModel: Bool {
@@ -1150,11 +1158,15 @@ final class AppState {
     }
 
     var canGenerateSelectedMeetingMinutes: Bool {
-        guard let selectedMeetingID, !selectedSegments.isEmpty else { return false }
+        guard let selectedMeetingID,
+              let meeting = meetings.first(where: { $0.id == selectedMeetingID }),
+              !meeting.isArchived,
+              !selectedSegments.isEmpty else { return false }
         return hasEnabledMeetingMinutesModel
             && selectedMeetingMinutesVisionWarning == nil
             && !isMeetingRecording(selectedMeetingID)
             && !isMeetingPostprocessing(selectedMeetingID)
+            && recordingRetranscriptionMeetingID != selectedMeetingID
             && !generatingMeetingMinutesIDs.contains(selectedMeetingID)
             && !isAudioImportActive(selectedMeetingID)
     }
@@ -1227,7 +1239,7 @@ final class AppState {
                 )
                 persistedMicrophoneDeviceID = snapshot.appSettings[AppSettingKey.microphoneDeviceID]
                 shouldSeedMeetingMinutesModel = snapshot.appSettings[AppSettingKey.meetingMinutesModelSeeded] != "true"
-                statusMessage = "本地数据库已初始化，请新建会议开始录音，结束后会自动一次性转写并生成纪要。"
+                statusMessage = "本地数据库已初始化，请新建会议开始录音；结束后自动一次性转写，可按需手动生成会议纪要。"
             } else {
                 meetings = snapshot.meetings
                 let initialVisibleMeetings = Self.visibleMeetings(from: snapshot.meetings, limit: Self.meetingPageSize)
@@ -2924,8 +2936,7 @@ final class AppState {
             selectedMeetingID = meetingID
             refreshVisibleMeetings()
             refreshExportPreview()
-            statusMessage = "已导入 \(segments.count) 条转写记录，正在进入会议纪要生成流程。"
-            startPostprocessing(meetingID: meetingID)
+            statusMessage = "已导入 \(segments.count) 条转写记录，核对后可手动点击“生成会议纪要”。"
             return meetingID
         } catch {
             statusMessage = "转写记录导入失败：\(error.localizedDescription)"
@@ -3378,8 +3389,10 @@ final class AppState {
             statusMessage = visionWarning
             return
         }
-        guard !isMeetingRecording(meetingID), !isMeetingPostprocessing(meetingID) else {
-            statusMessage = "请等待当前会议录音和自动纪要生成完成后再重新生成。"
+        guard !isMeetingRecording(meetingID),
+              !isMeetingPostprocessing(meetingID),
+              recordingRetranscriptionMeetingID != meetingID else {
+            statusMessage = "请等待当前会议录音或转写完成后再生成会议纪要。"
             return
         }
         let notes: [MeetingNoteContent]
@@ -3444,6 +3457,9 @@ final class AppState {
                 self.updateMeeting(id: meetingID) {
                     $0.status = .done
                     $0.minutesGenerationError = nil
+                }
+                if self.selectedMeetingID != meetingID {
+                    self.recentlyCompletedMeetingIDs.insert(meetingID)
                 }
                 do {
                     let generatedTitle = try self.persistGeneratedMeetingTitle(
@@ -4774,6 +4790,25 @@ final class AppState {
               postprocessingTasks[meetingID] == nil else {
             return
         }
+
+        let needsAudioTranscription = shouldTranscribeRecordedAudioBeforeMinutes(for: meeting)
+        guard needsAudioTranscription else {
+            postprocessingMeetingIDs.remove(meetingID)
+            postprocessingPhaseByMeeting.removeValue(forKey: meetingID)
+            _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
+            updateMeeting(id: meetingID) { meeting in
+                meeting.status = .done
+                meeting.minutesGenerationError = nil
+            }
+            if selectedMeetingID == meetingID {
+                refreshExportPreview()
+                statusMessage = segmentsByMeeting[meetingID, default: []].isEmpty
+                    ? "录音已保存，没有可转写的音频内容。"
+                    : "录音与转写记录已保存，核对后可手动点击“生成会议纪要”。"
+            }
+            return
+        }
+
         guard pendingPostprocessRecoveryMeetingIDs.contains(meetingID)
                 || setPostprocessRecoveryPending(true, meetingID: meetingID) else {
             postprocessingMeetingIDs.remove(meetingID)
@@ -4782,41 +4817,25 @@ final class AppState {
                 meeting.status = .failed
             }
             if selectedMeetingID == meetingID {
-                statusMessage = "会后处理未启动：无法保存恢复状态。"
+                statusMessage = "会后转写未启动：无法保存恢复状态。"
             }
             return
         }
 
-        let needsAudioTranscription = shouldTranscribeRecordedAudioBeforeMinutes(for: meeting)
         updateMeeting(id: meetingID) { meeting in
             meeting.status = .processing
         }
         postprocessingMeetingIDs.insert(meetingID)
-        postprocessingPhaseByMeeting[meetingID] = needsAudioTranscription ? .transcribing : .generatingMinutes
+        postprocessingPhaseByMeeting[meetingID] = .transcribing
         recentlyCompletedMeetingIDs.remove(meetingID)
-        if needsAudioTranscription {
-            let asrModelName = defaultModelSource(type: .asr).flatMap { $0.selectedModel ?? $0.name } ?? "未配置"
-            appendDebugLog(
-                category: "转写",
-                message: "会后一次性转写已加入队列：模型=\(asrModelName)；转写完成后将自动生成会议纪要。",
-                meetingID: meetingID
-            )
-            if selectedMeetingID == meetingID {
-                statusMessage = "录音已保存，正在一次性转写完整录音，完成后将自动生成会议纪要。"
-            }
-        } else {
-            let queuedModelName = defaultModelSource(type: .agent).flatMap { $0.selectedModel ?? $0.name } ?? "未配置"
-            appendDebugLog(
-                category: "纪要",
-                message: "自动纪要生成已加入队列：模型=\(queuedModelName)。",
-                meetingID: meetingID
-            )
-            if selectedMeetingID == meetingID {
-                let sourceMessage = meeting.captureSource == .imported
-                    ? "转写记录已导入"
-                    : "录音已保存"
-                statusMessage = "\(sourceMessage)，会议纪要已加入生成队列，将按顺序生成并更新标题。"
-            }
+        let asrModelName = defaultModelSource(type: .asr).flatMap { $0.selectedModel ?? $0.name } ?? "未配置"
+        appendDebugLog(
+            category: "转写",
+            message: "会后一次性转写已加入队列：模型=\(asrModelName)；默认不自动生成会议纪要。",
+            meetingID: meetingID
+        )
+        if selectedMeetingID == meetingID {
+            statusMessage = "录音已保存，正在一次性转写完整录音。"
         }
 
         let task = Task { [weak self] in
@@ -4829,6 +4848,12 @@ final class AppState {
 
     func waitForPostprocessing(meetingID: Meeting.ID) async {
         while postprocessingTasks[meetingID] != nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func waitForMeetingMinutesGeneration(meetingID: Meeting.ID) async {
+        while meetingMinutesGenerationTasks[meetingID] != nil || generatingMeetingMinutesIDs.contains(meetingID) {
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -4926,181 +4951,77 @@ final class AppState {
             return false
         }
 
-        if shouldTranscribeRecordedAudioBeforeMinutes(for: initialMeeting) {
-            postprocessingPhaseByMeeting[meetingID] = .transcribing
-            guard let asrSource = defaultModelSource(type: .asr),
-                  asrSource.baseURL.hasPrefix("mock://") || !asrSource.baseURL.contains("example.com") else {
-                appendDebugLog(
-                    category: "转写",
-                    message: "会后一次性转写未执行：阶段=模型配置；失败原因=未配置可用转写模型。",
-                    meetingID: meetingID
-                )
-                updateMeeting(id: meetingID) {
-                    $0.status = .failed
-                    $0.minutesGenerationError = nil
-                }
-                _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
-                if selectedMeetingID == meetingID {
-                    statusMessage = "录音已保存，但未配置可用的默认转写模型；请配置转写模型后点击“重新转写”。"
-                    refreshExportPreview()
-                }
-                return false
-            }
-
-            let transcriptionOutcome = await transcribeFullRecording(
-                meetingID: meetingID,
-                asrSource: asrSource,
-                mode: "会后自动转写"
-            )
-            switch transcriptionOutcome {
-            case .succeeded(let segmentCount):
-                postprocessingPhaseByMeeting[meetingID] = .generatingMinutes
-                if selectedMeetingID == meetingID {
-                    statusMessage = "完整录音转写完成（共 \(segmentCount) 段），正在生成会议纪要并更新标题。"
-                }
-            case .emptyAudio:
-                updateMeeting(id: meetingID) {
-                    $0.status = .done
-                    $0.minutesGenerationError = nil
-                }
-                if selectedMeetingID == meetingID {
-                    statusMessage = "录音时长为 0，没有可转写的内容，未生成会议纪要。"
-                    refreshExportPreview()
-                }
-                return true
-            case .cancelled:
-                return false
-            case .failed(let message):
-                updateMeeting(id: meetingID) {
-                    $0.status = .failed
-                    $0.minutesGenerationError = nil
-                }
-                _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
-                if selectedMeetingID == meetingID {
-                    statusMessage = "录音已保存，但会后转写失败：\(message) 可稍后点击“重新转写”。"
-                    refreshExportPreview()
-                }
-                return false
-            }
-        }
-
-        postprocessingPhaseByMeeting[meetingID] = .generatingMinutes
-        guard let meeting = meetings.first(where: { $0.id == meetingID }) else {
-            return false
-        }
-        let segments = segmentsByMeeting[meetingID, default: []].sorted(by: { $0.startMs < $1.startMs })
-        let notes: [MeetingNoteContent]
-        do {
-            notes = try loadMeetingNoteContents(meetingID: meetingID, includeOriginalData: true)
-        } catch {
-            let reason = errorDescription(from: error)
-            updateMeeting(id: meetingID) {
-                $0.status = .failed
-                $0.minutesGenerationError = "读取会议笔记失败：\(reason)"
-            }
-            appendDebugLog(
-                category: "纪要",
-                message: "自动纪要生成失败：阶段=读取会议笔记；失败原因=\(reason)；错误类型=\(errorTypeDescription(from: error))。",
-                meetingID: meetingID
-            )
-            return false
-        }
-        guard !segments.isEmpty else {
-            updateMeeting(id: meetingID) { meeting in
-                meeting.status = .done
-                meeting.minutesGenerationError = nil
-            }
-            if selectedMeetingID == meetingID {
-                statusMessage = "会议没有可用转写内容，未生成会议纪要。"
-                refreshExportPreview()
-            }
-            return true
-        }
-        guard let source = defaultModelSource(type: .agent),
-              source.baseURL.hasPrefix("mock://") || !source.baseURL.contains("example.com") else {
-            let reason = "未配置可用纪要模型"
-            appendDebugLog(
-                category: "纪要",
-                message: "自动纪要生成失败：阶段=模型配置；失败原因=\(reason)。",
-                meetingID: meetingID
-            )
-            if meeting.captureSource == .imported {
-                updateMeeting(id: meetingID) {
-                    $0.status = .failed
-                    $0.minutesGenerationError = "未配置可用纪要模型。"
-                }
-            } else {
-                updateMeeting(id: meetingID) {
-                    $0.status = .done
-                    $0.minutesGenerationError = nil
-                }
-            }
-            if selectedMeetingID == meetingID {
-                statusMessage = meeting.captureSource == .imported
-                    ? "标准会议纪要生成失败：未配置可用纪要模型。"
-                    : "未配置可用纪要模型，已保留原始转写，可稍后手动生成会议纪要。"
-                refreshExportPreview()
-            }
-            return meeting.captureSource != .imported
-        }
-
-        if source.supportsVision {
-            setMeetingNoteImageVisionStatus(notes, status: .processing)
-        }
-
-        do {
-            let artifact = try await generateStandardMeetingMinutes(
-                meeting: meeting,
-                segments: segments,
-                source: source,
-                prompt: meetingMinutesPrompt,
-                notes: notes
-            )
-            guard !Task.isCancelled,
-                  meetings.contains(where: { $0.id == meetingID }) else {
-                setMeetingNoteImageVisionStatus(notes, status: .pending)
-                return false
-            }
-            meetingMinutesArtifacts[meetingID] = artifact
-            // 外部系统交接不属于会议整理流程。
-            persistMeetingNoteVisionResults(artifact.noteVisionResults)
-            persistMeetingNoteVisionFailures(artifact.noteVisionFailures)
+        guard shouldTranscribeRecordedAudioBeforeMinutes(for: initialMeeting) else {
             updateMeeting(id: meetingID) {
                 $0.status = .done
                 $0.minutesGenerationError = nil
             }
-            appendDebugLog(category: "纪要", message: "自动纪要生成完成。", meetingID: meetingID)
-            var generatedTitle: String?
-            var titleUpdateError: Error?
-            do {
-                generatedTitle = try persistGeneratedMeetingTitle(
-                    meeting: meeting,
-                    artifact: artifact
-                )
-            } catch {
-                titleUpdateError = error
-            }
             if selectedMeetingID == meetingID {
                 refreshExportPreview()
-                if let titleUpdateError {
-                    setMinutesCompletionMessage("会议纪要已生成，但标题更新失败：\(titleUpdateError.localizedDescription)。", meetingID: meetingID)
-                } else {
-                    let titleMessage = generatedTitle.map { "，标题已更新为“\($0)”" } ?? ""
-                    let imageMessage = artifact.noteVisionFailures.isEmpty
-                        ? ""
-                        : "；\(artifact.noteVisionFailures.count) 张图片识别失败，已保留原因且未影响纪要生成"
-                    setMinutesCompletionMessage("会议纪要已生成\(titleMessage)\(imageMessage)，可导出 MD 或 HTML。", meetingID: meetingID)
-                }
             }
-        } catch is CancellationError {
-            setMeetingNoteImageVisionStatus(notes, status: .pending)
-            return false
-        } catch {
-            setMeetingNoteImageVisionStatus(notes, status: .pending)
-            markStandardMinutesGenerationFailed(meetingID: meetingID, error: error, source: source, mode: "自动")
+            return true
+        }
+
+        postprocessingPhaseByMeeting[meetingID] = .transcribing
+        guard let asrSource = defaultModelSource(type: .asr),
+              asrSource.baseURL.hasPrefix("mock://") || !asrSource.baseURL.contains("example.com") else {
+            appendDebugLog(
+                category: "转写",
+                message: "会后一次性转写未执行：阶段=模型配置；失败原因=未配置可用转写模型。",
+                meetingID: meetingID
+            )
+            updateMeeting(id: meetingID) {
+                $0.status = .failed
+                $0.minutesGenerationError = nil
+            }
+            _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
+            if selectedMeetingID == meetingID {
+                statusMessage = "录音已保存，但未配置可用的默认转写模型；请配置转写模型后点击“重新转写”。"
+                refreshExportPreview()
+            }
             return false
         }
-        return true
+
+        let transcriptionOutcome = await transcribeFullRecording(
+            meetingID: meetingID,
+            asrSource: asrSource,
+            mode: "会后自动转写"
+        )
+        switch transcriptionOutcome {
+        case .succeeded(let segmentCount):
+            updateMeeting(id: meetingID) {
+                $0.status = .done
+                $0.minutesGenerationError = nil
+            }
+            if selectedMeetingID == meetingID {
+                statusMessage = "完整录音转写完成（共 \(segmentCount) 段），核对后可手动点击“生成会议纪要”。"
+                refreshExportPreview()
+            }
+            return true
+        case .emptyAudio:
+            updateMeeting(id: meetingID) {
+                $0.status = .done
+                $0.minutesGenerationError = nil
+            }
+            if selectedMeetingID == meetingID {
+                statusMessage = "录音时长为 0，没有可转写的内容。"
+                refreshExportPreview()
+            }
+            return true
+        case .cancelled:
+            return false
+        case .failed(let message):
+            updateMeeting(id: meetingID) {
+                $0.status = .failed
+                $0.minutesGenerationError = nil
+            }
+            _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
+            if selectedMeetingID == meetingID {
+                statusMessage = "录音已保存，但会后转写失败：\(message) 可稍后点击“重新转写”。"
+                refreshExportPreview()
+            }
+            return false
+        }
     }
 
     private func persistGeneratedMeetingTitle(

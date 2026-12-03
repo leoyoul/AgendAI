@@ -41,10 +41,14 @@ struct MeetingStatusBadge: View {
     var body: some View {
         Label(status.displayName, systemImage: systemImage)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(.primary)
+            .foregroundStyle(status == .draft ? .secondary : tint)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(tint.opacity(0.12), in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(tint.opacity(0.22), lineWidth: 0.75)
+            )
             .symbolEffect(.pulse, options: .repeating, isActive: status == .recording)
             .accessibilityLabel("会议状态：\(status.displayName)")
     }

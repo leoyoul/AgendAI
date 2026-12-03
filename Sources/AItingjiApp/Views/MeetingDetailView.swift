@@ -29,8 +29,13 @@ struct MeetingDetailView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
                 header
-                if appState.isPostprocessingSelectedMeeting {
-                    PostprocessingLockBanner(phase: appState.selectedMeetingPostprocessingPhase)
+                if let bannerMode = activeProcessingBannerMode {
+                    PostprocessingLockBanner(
+                        mode: bannerMode,
+                        onStopRetranscription: bannerMode == .manualRetranscribing
+                            ? { appState.stopSelectedRecordingRetranscription() }
+                            : nil
+                    )
                 } else if meeting.isArchived {
                     MeetingContentLockBanner(meeting: meeting)
                 }
@@ -47,13 +52,14 @@ struct MeetingDetailView: View {
                         HStack(spacing: 6) {
                             Image(systemName: tab.systemImage)
                             Text(tab.title)
+                            tabIndicator(for: tab)
                         }
                         .font(.system(size: 13, weight: selectedTab == tab ? .semibold : .medium))
                         .foregroundStyle(selectedTab == tab ? Color.primary : Color.secondary)
                         .padding(.horizontal, 12)
-                        .frame(height: 30)
+                        .frame(height: 32)
                         .frame(maxWidth: .infinity)
-                        .background(selectedTab == tab ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                        .background(selectedTab == tab ? Color.accentColor.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
                         .contentShape(RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
@@ -63,7 +69,7 @@ struct MeetingDetailView: View {
             }
             .padding(5)
             .modifier(AppGlassSurface(cornerRadius: 14))
-            .frame(maxWidth: 520)
+            .frame(maxWidth: 580)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 28)
             .padding(.bottom, 16)
@@ -197,13 +203,19 @@ struct MeetingDetailView: View {
                         MeetingAudioPlaybackView(meeting: meeting)
                     }
                 }
-                MeetingTranscriptView()
+                MeetingTranscriptView(
+                    onGenerateMinutes: triggerManualMinutesGeneration,
+                    onOpenMinutes: { selectedTab = .minutes }
+                )
             }
         case .transcript:
             VStack(spacing: 20) {
                 MeetingAudioPlaybackView(meeting: meeting)
                 exportPanel
-                MeetingTranscriptView()
+                MeetingTranscriptView(
+                    onGenerateMinutes: triggerManualMinutesGeneration,
+                    onOpenMinutes: { selectedTab = .minutes }
+                )
             }
         case .minutes:
             meetingMinutesPanel
@@ -341,34 +353,29 @@ struct MeetingDetailView: View {
     }
 
     private var meetingMinutesPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let includedNoteCount = appState.notesByMeeting[meeting.id, default: []].filter(\.includeInMinutes).count
+
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("会议纪要", systemImage: "doc.text")
                     .font(.headline)
                 Spacer()
                 if appState.isGeneratingSelectedMeetingMinutes {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("排队/生成中")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("生成中")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if appState.selectedMeetingMinutesArtifact != nil {
                     Button {
-                        if appState.selectedMeetingMinutesArtifact == nil {
-                            appState.generateSelectedMeetingMinutes()
-                        } else {
-                            additionalMinutesPrompt = ""
-                            preservesManualActions = true
-                            replacesManualContent = false
-                            showsMinutesPromptSheet = true
-                        }
+                        additionalMinutesPrompt = ""
+                        preservesManualActions = true
+                        replacesManualContent = false
+                        showsMinutesPromptSheet = true
                     } label: {
-                        Label(
-                            appState.selectedMeetingMinutesArtifact == nil
-                                ? (appState.selectedMeetingMinutesGenerationError == nil ? "生成会议纪要" : "重新生成")
-                                : "继续整理",
-                            systemImage: "sparkles"
-                        )
+                        Label("继续整理", systemImage: "sparkles")
                     }
                     .appPrimaryAction()
                     .disabled(!appState.canGenerateSelectedMeetingMinutes)
@@ -394,26 +401,30 @@ struct MeetingDetailView: View {
                         .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button { showsMinutesEditor = true } label: {
                         Label("编辑正文", systemImage: "pencil")
                     }
+                    .buttonStyle(.bordered)
                     .disabled(appState.isSelectedMeetingContentLocked || appState.isMeetingRecording(meeting.id))
                     Button {
                         appState.previewSelectedMeetingMinutesHTML()
                     } label: {
                         Label("预览 HTML", systemImage: "eye")
                     }
+                    .buttonStyle(.bordered)
                     Button {
                         appState.exportSelectedMeetingMinutes(.markdown)
                     } label: {
                         Label("导出 MD", systemImage: "square.and.arrow.down")
                     }
+                    .buttonStyle(.bordered)
                     Button {
                         appState.exportSelectedMeetingMinutes(.html)
                     } label: {
                         Label("导出 HTML", systemImage: "square.and.arrow.down")
                     }
+                    .buttonStyle(.bordered)
                     Spacer()
                     Text("仅依据本场会议资料")
                         .font(.caption)
@@ -425,26 +436,79 @@ struct MeetingDetailView: View {
                 )
                 .padding(.vertical, 4)
             } else if appState.isGeneratingSelectedMeetingMinutes {
-                ContentUnavailableView(
-                    "会议纪要排队/生成中",
-                    systemImage: "doc.text.magnifyingglass",
-                    description: Text("系统会按提交顺序逐个生成；可以切换到其他会议，结果会保留在当前会议。")
-                )
-                .frame(maxWidth: .infinity, minHeight: 180)
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text("正在生成会议纪要")
+                        .font(.headline)
+                    Text("将根据当前转写记录与会议笔记生成结构化纪要并更新标题；可以切换到其他会议，结果会保留在当前会议。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                }
+                .frame(maxWidth: .infinity, minHeight: 220)
             } else if let error = appState.selectedMeetingMinutesGenerationError {
-                ContentUnavailableView(
-                    "标准会议纪要生成失败",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text("\(error)\n\n原始转写已保留，可点击“重新生成”再次处理。")
-                )
-                .frame(maxWidth: .infinity, minHeight: 180)
+                ContentUnavailableView {
+                    Label("标准会议纪要生成失败", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("\(error)\n\n原始转写已保留，可随时点击下方按钮重新生成。")
+                } actions: {
+                    Button {
+                        appState.generateSelectedMeetingMinutes()
+                    } label: {
+                        Label("重新生成", systemImage: "sparkles")
+                    }
+                    .appPrimaryAction()
+                    .controlSize(.large)
+                    .disabled(!appState.canGenerateSelectedMeetingMinutes)
+                }
+                .frame(maxWidth: .infinity, minHeight: 220)
             } else {
-                ContentUnavailableView(
-                    "尚未生成会议纪要",
-                    systemImage: "doc.text",
-                    description: Text(emptyMinutesDescription)
-                )
-                .frame(maxWidth: .infinity, minHeight: 180)
+                ContentUnavailableView {
+                    Label("按需生成会议纪要", systemImage: "sparkles")
+                } description: {
+                    VStack(spacing: 8) {
+                        Text(emptyMinutesDescription)
+                            .multilineTextAlignment(.center)
+                        if !appState.selectedSegments.isEmpty {
+                            HStack(spacing: 8) {
+                                Label("\(appState.selectedSegments.count) 段转写记录", systemImage: "text.bubble")
+                                if includedNoteCount > 0 {
+                                    Text("·")
+                                    Label("\(includedNoteCount) 条笔记", systemImage: "note.text")
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.secondary.opacity(0.08), in: Capsule())
+                        }
+                    }
+                } actions: {
+                    if !appState.selectedSegments.isEmpty {
+                        if appState.hasEnabledMeetingMinutesModel {
+                            Button {
+                                appState.generateSelectedMeetingMinutes()
+                            } label: {
+                                Label("根据转写生成会议纪要", systemImage: "sparkles")
+                            }
+                            .appPrimaryAction()
+                            .controlSize(.large)
+                            .disabled(!appState.canGenerateSelectedMeetingMinutes)
+                        } else {
+                            Button {
+                                onOpenModelSettings()
+                            } label: {
+                                Label("前往配置纪要模型", systemImage: "slider.horizontal.3")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 220)
             }
 
         }
@@ -576,14 +640,82 @@ struct MeetingDetailView: View {
         return output as Data
     }
 
+    private var activeProcessingBannerMode: ProcessingBannerMode? {
+        if appState.isRecordingRetranscriptionSelectedMeeting {
+            return .manualRetranscribing
+        }
+        if appState.selectedMeetingPostprocessingPhase == .transcribing {
+            return .autoTranscribing
+        }
+        if appState.isGeneratingSelectedMeetingMinutes {
+            return .generatingMinutes
+        }
+        return nil
+    }
+
+    private func triggerManualMinutesGeneration() {
+        selectedTab = .minutes
+        appState.generateSelectedMeetingMinutes()
+    }
+
+    @ViewBuilder
+    private func tabIndicator(for tab: MeetingDetailTab) -> some View {
+        switch tab {
+        case .recording:
+            if appState.isMeetingRecording(meeting.id) {
+                Circle()
+                    .fill(appState.recordingStartupState == .paused ? Color.orange : Color.red)
+                    .frame(width: 6, height: 6)
+            }
+        case .transcript:
+            if appState.isTranscribingSelectedMeeting {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if !appState.selectedSegments.isEmpty {
+                Text("\(appState.selectedSegments.count)")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.secondary.opacity(0.14), in: Capsule())
+            }
+        case .notes:
+            let noteCount = appState.notesByMeeting[meeting.id, default: []].count
+            if noteCount > 0 {
+                Text("\(noteCount)")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.secondary.opacity(0.14), in: Capsule())
+            }
+        case .minutes:
+            if appState.isGeneratingSelectedMeetingMinutes {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if appState.selectedMeetingMinutesArtifact != nil {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 6, height: 6)
+            } else if appState.selectedMeetingMinutesGenerationError != nil {
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 6, height: 6)
+            }
+        }
+    }
+
     private var emptyMinutesDescription: String {
+        if appState.isTranscribingSelectedMeeting {
+            return "正在一次性转写完整录音，完成后可核对转写并点击生成会议纪要。"
+        }
         if appState.selectedSegments.isEmpty {
-            return "会议产生转写内容后即可生成。"
+            return "完成录音转写或导入转写记录后，即可按需手动生成会议纪要。"
         }
         if !appState.hasEnabledMeetingMinutesModel {
-            return "请先在模型配置中新增并启用纪要模型。"
+            return "已获得转写内容；请先在模型配置中新增并启用纪要模型，再手动生成。"
         }
-        return "生成后可直接预览并导出 MD 或 HTML。"
+        return "默认不自动生成会议纪要；核对转写记录与笔记后，点击下方按钮生成并自动更新标题。"
     }
 
 }
@@ -883,22 +1015,54 @@ private struct MeetingNoteImageThumbnail: View {
     }
 }
 
+private enum ProcessingBannerMode: Equatable {
+    case autoTranscribing
+    case manualRetranscribing
+    case generatingMinutes
+}
+
 private struct PostprocessingLockBanner: View {
-    let phase: MeetingPostprocessingPhase?
+    let mode: ProcessingBannerMode
+    let onStopRetranscription: (() -> Void)?
 
     private var title: String {
-        phase == .transcribing ? "完整录音转写中" : "会议纪要排队/生成中"
+        switch mode {
+        case .autoTranscribing:
+            return "完整录音转写中"
+        case .manualRetranscribing:
+            return "正在重新转写完整录音"
+        case .generatingMinutes:
+            return "会议纪要生成中"
+        }
     }
 
     private var subtitle: String {
-        if phase == .transcribing {
-            return "正在将完整录音一次性发送给转写模型，完成后会自动生成正式纪要并更新标题；当前会议暂不可编辑或归档，可切换页面或开始下一场会议。"
+        switch mode {
+        case .autoTranscribing:
+            return "正在一次性转写完整录音；完成后可核对转写并按需手动生成会议纪要。可切换其他会议或开始新录音。"
+        case .manualRetranscribing:
+            return "正在重新转写完整录音，不会自动覆盖已有会议纪要；停止后将保留原有转写记录。"
+        case .generatingMinutes:
+            return "正在根据当前转写记录与笔记生成正式纪要并更新标题；当前会议暂不可编辑或归档，可切换其他会议。"
         }
-        return "系统会按提交顺序生成正式纪要并更新标题；当前会议暂不可编辑或归档，可切换页面或开始下一场会议。"
     }
 
     private var badgeText: String {
-        phase == .transcribing ? "转写中" : "处理中"
+        switch mode {
+        case .autoTranscribing, .manualRetranscribing:
+            return "转写中"
+        case .generatingMinutes:
+            return "生成中"
+        }
+    }
+
+    private var accentColor: Color {
+        switch mode {
+        case .autoTranscribing, .manualRetranscribing:
+            return .blue
+        case .generatingMinutes:
+            return .orange
+        }
     }
 
     var body: some View {
@@ -908,24 +1072,29 @@ private struct PostprocessingLockBanner: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     .font(.headline)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(accentColor)
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if let onStopRetranscription {
+                Button("停止转写", role: .destructive, action: onStopRetranscription)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
             Text(badgeText)
                 .font(.caption.bold())
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(.orange.opacity(0.16), in: Capsule())
-                .foregroundStyle(.orange)
+                .background(accentColor.opacity(0.14), in: Capsule())
+                .foregroundStyle(accentColor)
         }
         .padding(14)
-        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .background(accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
-                .stroke(.orange.opacity(0.35), lineWidth: 1)
+                .stroke(accentColor.opacity(0.32), lineWidth: 1)
         )
     }
 }
