@@ -1,4 +1,5 @@
 import AItingjiCore
+import CryptoKit
 import Foundation
 
 private actor MeetingMinutesGenerationQueue {
@@ -127,6 +128,8 @@ struct MeetingMinutesDocument: Codable, Equatable, Sendable {
     var archiveItems: [String]
     var sensitiveNote: String
     var preparedDate: String
+    var actionsManuallyEdited: Bool? = nil
+    var manuallyEditedAt: Date? = nil
 }
 
 extension MeetingMinutesDocument {
@@ -190,6 +193,7 @@ struct MeetingMinutesMainTopic: Codable, Equatable, Sendable {
 }
 
 struct MeetingMinutesAction: Codable, Equatable, Sendable {
+    var id: String? = nil
     var action: String
     var owners: [String]
     var deadline: String
@@ -198,6 +202,22 @@ struct MeetingMinutesAction: Codable, Equatable, Sendable {
     var acceptanceCriteria: String? = nil
     var status: String? = nil
     var evidence: String? = nil
+}
+
+extension MeetingMinutesAction {
+    var legacyFingerprint: String {
+        let text = [action, owners.joined(separator: "、"), deadline.trimmingCharacters(in: .whitespacesAndNewlines), deliverable ?? ""]
+            .joined(separator: "|")
+        return SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func sourceKey(meetingID: String) -> String {
+        // Legacy-backed IDs keep the original source key even after their fields change.
+        if let id, id.hasPrefix("legacy:") {
+            return "minutes:\(meetingID):\(id.dropFirst("legacy:".count))"
+        }
+        return id.map { "minutes:\(meetingID):action:\($0)" } ?? "minutes:\(meetingID):\(legacyFingerprint)"
+    }
 }
 
 struct MeetingMinutesRisk: Codable, Equatable, Sendable {
@@ -285,7 +305,9 @@ struct MeetingMinutesGenerator: Sendable {
         vocabulary: MeetingMinutesVocabulary = .empty,
         prompt: String = PostprocessPrompt.meetingMinutes,
         additionalPrompt: String = "",
-        notes: [MeetingNoteContent] = []
+        notes: [MeetingNoteContent] = [],
+        preserveManualActions: Bool = true,
+        replaceManualContent: Bool = false
     ) async throws -> MeetingMinutesArtifact {
         try await generationQueue.enqueue(
             sourceID: source.id,
@@ -298,7 +320,9 @@ struct MeetingMinutesGenerator: Sendable {
                 vocabulary: vocabulary,
                 prompt: prompt,
                 additionalPrompt: additionalPrompt,
-                notes: notes
+                notes: notes,
+                preserveManualActions: preserveManualActions,
+                replaceManualContent: replaceManualContent
             )
         }
     }
@@ -310,8 +334,14 @@ struct MeetingMinutesGenerator: Sendable {
         vocabulary: MeetingMinutesVocabulary,
         prompt: String,
         additionalPrompt: String,
-        notes: [MeetingNoteContent]
+        notes: [MeetingNoteContent],
+        preserveManualActions: Bool,
+        replaceManualContent: Bool
     ) async throws -> MeetingMinutesArtifact {
+        let baseline = try load(meetingID: meeting.id)
+        if baseline?.document.manuallyEditedAt != nil && !replaceManualContent {
+            throw MeetingMinutesEditError.message("纪要已有人工编辑，请确认替换后再重新整理。")
+        }
         let transcript = vocabulary.normalize(
             MarkdownExporter().export(meeting: meeting, segments: segments)
         )
@@ -378,7 +408,7 @@ struct MeetingMinutesGenerator: Sendable {
             draft = vocabulary.normalize(selectedDraftFromInitialResponse)
         }
 
-        let document = Self.resolvingActionOwners(
+        var document = Self.resolvingActionOwners(
             vocabulary.normalize(
                 Self.makeDocument(
                     meeting: meeting,
@@ -390,6 +420,16 @@ struct MeetingMinutesGenerator: Sendable {
             ),
             vocabulary: vocabulary
         )
+        guard try load(meetingID: meeting.id)?.document == baseline?.document else {
+            throw MeetingMinutesEditError.message("整理期间纪要已变化，已保留最新内容，请重新打开后再整理。")
+        }
+        let previous = baseline
+        if preserveManualActions, previous?.document.actionsManuallyEdited == true {
+            document.actions = previous!.document.actions
+            document.actionsManuallyEdited = true
+        } else {
+            document.actions = Self.reusingActionIdentities(document.actions, previous: previous?.document.actions ?? [])
+        }
         let artifact = MeetingMinutesArtifact(
             document: document,
             markdown: MeetingMinutesRenderer.markdown(document, notes: renderedNotes),
@@ -943,7 +983,84 @@ struct MeetingMinutesGenerator: Sendable {
         return components.isEmpty ? "根对象" : components.joined(separator: ".")
     }
 
+    /// Only unambiguous title or evidence matches carry identity across AI regeneration.
+    /// Legacy actions retain their fingerprint association until their first edit.
+    static func reusingActionIdentities(_ actions: [MeetingMinutesAction], previous: [MeetingMinutesAction]) -> [MeetingMinutesAction] {
+        var used: Set<Int> = []
+        return actions.map { action in
+            var action = action
+            let titleMatches = previous.indices.filter {
+                !used.contains($0) && previous[$0].action.trimmingCharacters(in: .whitespacesAndNewlines)
+                    == action.action.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let evidence = (action.evidence ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let evidenceMatches = previous.indices.filter {
+                !used.contains($0) && !evidence.isEmpty && evidence != "待确认"
+                    && (previous[$0].evidence ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == evidence
+            }
+            let match = titleMatches.count == 1 ? titleMatches.first
+                : (evidenceMatches.count == 1 ? evidenceMatches.first : nil)
+            if let match {
+                used.insert(match)
+                action.id = previous[match].id ?? "legacy:\(previous[match].legacyFingerprint)"
+            } else {
+                action.id = UUID().uuidString
+            }
+            return action
+        }
+    }
+
+    func save(_ artifact: MeetingMinutesArtifact) throws {
+        try persist(artifact)
+    }
+
+    /// Re-render only the document, retaining the original rendered note/image appendix verbatim.
+    func replacingDocument(_ document: MeetingMinutesDocument, in original: MeetingMinutesArtifact) -> MeetingMinutesArtifact {
+        var result = original
+        result.document = document
+        result.markdown = MeetingMinutesRenderer.markdown(document)
+        if let range = original.markdown.range(of: "\n## 附件：人工笔记与图片资料") {
+            result.markdown += "\n" + original.markdown[range.lowerBound...]
+        }
+        result.html = MeetingMinutesRenderer.html(document)
+        if let start = original.html.range(of: "<section class=\"notes-section\""),
+           let end = original.html.range(of: "</section>", range: start.lowerBound..<original.html.endIndex) {
+            let appendix = String(original.html[start.lowerBound..<end.upperBound])
+            if let insertion = result.html.range(of: "</main>") {
+                result.html.insert(contentsOf: appendix, at: insertion.lowerBound)
+            } else {
+                result.html += appendix
+            }
+        }
+        return result
+    }
+
     private func persist(_ artifact: MeetingMinutesArtifact) throws {
+        let extensions = ["json", "notes", "md", "html"]
+        let urls = extensions.map { cachedURL(meetingID: artifact.document.meetingID, pathExtension: $0) }
+        let previous = try urls.map { url -> Data? in
+            FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+        }
+        do {
+            try writeArtifact(artifact)
+        } catch {
+            let originalError = error
+            do {
+                for (url, data) in zip(urls, previous) {
+                    if let data {
+                        try data.write(to: url, options: .atomic)
+                    } else if FileManager.default.fileExists(atPath: url.path) {
+                        try FileManager.default.removeItem(at: url)
+                    }
+                }
+            } catch {
+                throw MeetingMinutesEditError.message("纪要保存失败：\(originalError.localizedDescription)；恢复旧文件失败：\(error.localizedDescription)")
+            }
+            throw originalError
+        }
+    }
+
+    private func writeArtifact(_ artifact: MeetingMinutesArtifact) throws {
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         let meetingID = artifact.document.meetingID
         let encoder = JSONEncoder()
@@ -1516,12 +1633,12 @@ enum MeetingMinutesRenderer {
         if document.actions.isEmpty {
             lines.append("暂无明确待办。")
         } else {
-            lines += ["| 待办事项 | 负责人 | 交付物 | 截止时间 | 时间节点状态 |", "|---|---|---|---|---|"]
+            lines += ["| 待办事项 | 负责人 | 交付物 | 截止时间 | 时间节点状态 | 依赖 | 验收标准 | 任务状态 | 依据 |", "|---|---|---|---|---|---|---|---|---|"]
             for action in document.actions {
                 let owners = action.owners.isEmpty ? "待确认" : action.owners.joined(separator: "、")
                 let deadline = action.deadline.trimmingCharacters(in: .whitespacesAndNewlines)
                 let deadlineStatus = deadline.isEmpty || deadline == "待确认" ? "未明确" : "已明确"
-                lines.append("| \(md(action.action)) | \(md(owners)) | \(md(action.deliverable ?? "待确认")) | \(md(deadline.isEmpty ? "待确认" : deadline)) | \(deadlineStatus) |")
+                lines.append("| \(md(action.action)) | \(md(owners)) | \(md(action.deliverable ?? "待确认")) | \(md(deadline.isEmpty ? "待确认" : deadline)) | \(deadlineStatus) | \(md((action.dependencies ?? []).joined(separator: "；"))) | \(md(action.acceptanceCriteria ?? "待确认")) | \(md(action.status ?? "待确认")) | \(md(action.evidence ?? "待确认")) |")
             }
         }
 
@@ -1856,7 +1973,7 @@ enum MeetingMinutesRenderer {
             let deadline = action.deadline.trimmingCharacters(in: .whitespacesAndNewlines)
             let deadlineValue = deadline.isEmpty ? "待确认" : deadline
             let deadlineStatus = deadline.isEmpty || deadline == "待确认" ? "未明确" : "已明确"
-            return "<tr><td>\(htmlEscape(action.action))</td><td>\(htmlEscape(owners))</td><td>\(htmlParagraph(action.deliverable ?? "待确认"))</td><td>\(htmlEscape(deadlineValue))</td><td><span class=\"status\">\(deadlineStatus)</span></td></tr>"
+            return "<tr><td>\(htmlEscape(action.action))</td><td>\(htmlEscape(owners))</td><td>\(htmlParagraph(action.deliverable ?? "待确认"))</td><td>\(htmlEscape(deadlineValue))</td><td><span class=\"status\">\(deadlineStatus)</span></td><td>\(htmlParagraph((action.dependencies ?? []).joined(separator: "；")))</td><td>\(htmlParagraph(action.acceptanceCriteria ?? "待确认"))</td><td>\(htmlEscape(action.status ?? "待确认"))</td><td>\(htmlEscape(action.evidence ?? "待确认"))</td></tr>"
         }.joined(separator: "\n")
         let milestoneRows = document.milestones.map { milestone in
             "<tr><td>\(htmlEscape(milestone.date))</td><td>\(htmlEscape(milestone.target))</td></tr>"
@@ -1917,7 +2034,7 @@ enum MeetingMinutesRenderer {
             <section aria-label="会议议程与讨论"><h2>三、会议议程与讨论</h2>\(topicBlocks.isEmpty ? "<p>暂无可确认的议题，待人工复核。</p>" : topicBlocks)</section>
             <section aria-label="会议结论"><h2>四、会议结论</h2>\(conclusionBlocks.isEmpty ? "<p>暂无明确结论，待人工复核。</p>" : conclusionBlocks)</section>
             <section aria-label="未决事项"><h2>五、未决事项</h2><div class="table-wrap"><table class="data-table"><thead><tr><th>未决事项</th><th>可能影响</th><th>处理要求</th><th>下一步</th><th>责任人</th><th>时间节点</th></tr></thead><tbody>\(unresolvedRows.isEmpty ? "<tr><td colspan=\"6\">暂无明确未决事项。</td></tr>" : unresolvedRows)</tbody></table></div></section>
-            <section aria-label="已确定待办"><h2>六、已确定待办</h2><div class="table-wrap"><table class="data-table"><thead><tr><th>待办事项</th><th>负责人</th><th>交付物</th><th>截止时间</th><th>时间节点状态</th></tr></thead><tbody>\(actionRows.isEmpty ? "<tr><td colspan=\"5\">暂无明确待办。</td></tr>" : actionRows)</tbody></table></div></section>
+            <section aria-label="已确定待办"><h2>六、已确定待办</h2><div class="table-wrap"><table class="data-table"><thead><tr><th>待办事项</th><th>负责人</th><th>交付物</th><th>截止时间</th><th>时间节点状态</th><th>依赖</th><th>验收标准</th><th>任务状态</th><th>依据</th></tr></thead><tbody>\(actionRows.isEmpty ? "<tr><td colspan=\"9\">暂无明确待办。</td></tr>" : actionRows)</tbody></table></div></section>
             <section aria-label="时间节点与归档资料"><h2>七、时间节点与归档资料</h2><div class="table-wrap"><table class="data-table"><thead><tr><th>时间节点</th><th>目标</th></tr></thead><tbody>\(milestoneRows.isEmpty ? "<tr><td colspan=\"2\">暂无明确时间节点。</td></tr>" : milestoneRows)</tbody></table></div><div class="note">\(archive)\n<p>\(htmlEscape(document.sensitiveNote))</p></div></section>
             <footer><span>整理日期：\(htmlEscape(document.preparedDate))</span><span>会议依据：\(htmlEscape(document.sources.joined(separator: "；")))</span></footer>
           </main>

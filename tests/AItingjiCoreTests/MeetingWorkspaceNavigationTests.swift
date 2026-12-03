@@ -64,15 +64,15 @@ struct MeetingWorkspaceNavigationTests {
     }
 
     @Test("opening a meeting from Agent settings returns to Agent settings")
-    func agentSettingsReturnsAfterMeeting() {
+    func modelSettingsReturnsAfterMeeting() {
         var navigation = MeetingWorkspaceNavigation(displayedWeekDate: displayedWeekDate)
-        _ = navigation.selectDestination(.agentSettings)
+        _ = navigation.selectDestination(.models)
         _ = navigation.openMeeting("meeting-from-agent-settings")
 
         navigation.detailMeetingID = nil
 
-        #expect(navigation.destination == .agentSettings)
-        #expect(navigation.lastNonMeetingDestination == .agentSettings)
+        #expect(navigation.destination == .models)
+        #expect(navigation.lastNonMeetingDestination == .models)
     }
 
     @Test("opening an archived meeting returns to archive")

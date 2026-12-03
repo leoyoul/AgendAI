@@ -30,7 +30,7 @@ public struct PermissionService: Sendable {
     }
 
     public func screenRecordingStatus() -> CapturePermissionStatus {
-        CGPreflightScreenCaptureAccess() ? .authorized : .denied
+        CGPreflightScreenCaptureAccess() ? .authorized : .unknown
     }
 
     @discardableResult

@@ -86,6 +86,24 @@ public final class Database: @unchecked Sendable {
         try addColumnIfMissing(table: "people", column: "zentao_account", definition: "TEXT NOT NULL DEFAULT ''")
         try addColumnIfMissing(table: "people", column: "zentao_user_id", definition: "TEXT NOT NULL DEFAULT ''")
         try addColumnIfMissing(table: "people", column: "is_calendar_visible", definition: "INTEGER NOT NULL DEFAULT 0")
+        try addColumnIfMissing(table: "meeting_audio_imports", column: "failed_stage", definition: "TEXT")
+        try addColumnIfMissing(table: "meeting_audio_imports", column: "next_chunk_index", definition: "INTEGER NOT NULL DEFAULT 0")
+        try addColumnIfMissing(table: "meeting_audio_imports", column: "chunk_duration_ms", definition: "INTEGER NOT NULL DEFAULT 10000")
+        try transaction {
+            let hadWorkItemInboxState = try tableHasColumn(table: "work_items", column: "inbox_state")
+            try addColumnIfMissing(table: "work_items", column: "inbox_state", definition: "TEXT NOT NULL DEFAULT 'imported'")
+            try addColumnIfMissing(table: "work_items", column: "imported_at", definition: "REAL")
+            try addColumnIfMissing(table: "work_item_origins", column: "external_json", definition: "TEXT")
+            if !hadWorkItemInboxState {
+                try execute(
+                    """
+                    UPDATE work_items
+                    SET inbox_state = CASE WHEN status = 'pending_confirmation' THEN 'pending' ELSE 'imported' END,
+                        imported_at = CASE WHEN status = 'pending_confirmation' THEN NULL ELSE created_at END;
+                    """
+                )
+            }
+        }
         try addColumnIfMissing(table: "meetings", column: "is_archived", definition: "INTEGER NOT NULL DEFAULT 0")
         try addColumnIfMissing(table: "meetings", column: "audio_file_path", definition: "TEXT")
         try addColumnIfMissing(table: "meetings", column: "microphone_audio_file_path", definition: "TEXT")
@@ -200,6 +218,7 @@ public final class Database: @unchecked Sendable {
             "CREATE INDEX IF NOT EXISTS idx_meetings_archived_created ON meetings(is_archived, created_at DESC);",
             "CREATE INDEX IF NOT EXISTS idx_unknown_speakers_meeting ON meeting_unknown_speakers(meeting_id);",
             "CREATE INDEX IF NOT EXISTS idx_terminology_canonical ON terminology_entries(canonical_name);",
+            "CREATE INDEX IF NOT EXISTS idx_audio_imports_meeting_updated ON meeting_audio_imports(meeting_id, updated_at DESC);",
             "CREATE INDEX IF NOT EXISTS idx_agent_jobs_meeting_created ON meeting_agent_jobs(meeting_id, created_at DESC);",
             "CREATE INDEX IF NOT EXISTS idx_agent_jobs_status_updated ON meeting_agent_jobs(status, updated_at);",
             "CREATE INDEX IF NOT EXISTS idx_agent_results_meeting_imported ON meeting_agent_results(meeting_id, imported_at DESC);",
@@ -350,6 +369,11 @@ public final class Database: @unchecked Sendable {
         try execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition);")
     }
 
+    private func tableHasColumn(table: String, column: String) throws -> Bool {
+        try query("PRAGMA table_info(\(table));")
+            .contains { $0["name"]?.stringValue == column }
+    }
+
     private static let schema = """
     CREATE TABLE IF NOT EXISTS model_sources (
         id TEXT PRIMARY KEY,
@@ -399,6 +423,20 @@ public final class Database: @unchecked Sendable {
         is_active INTEGER NOT NULL DEFAULT 1,
         created_at TEXT,
         updated_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS meeting_audio_imports (
+        meeting_id TEXT PRIMARY KEY,
+        parts_json TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        warning_message TEXT,
+        error_message TEXT,
+        failed_stage TEXT,
+        next_chunk_index INTEGER NOT NULL DEFAULT 0,
+        chunk_duration_ms INTEGER NOT NULL DEFAULT 10000,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        FOREIGN KEY(meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS meetings (
@@ -598,6 +636,11 @@ public final class Database: @unchecked Sendable {
         evidence_json TEXT NOT NULL DEFAULT '[]',
         created_at REAL NOT NULL,
         FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS work_item_source_tombstones (
+        source_key TEXT PRIMARY KEY,
+        deleted_at REAL NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS voiceprint_samples (

@@ -10,7 +10,7 @@ struct VocabularyView: View {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("常用词库")
-                        .font(.title2.bold())
+                        .font(AppTypography.settingsTitle)
                     Text("\(appState.terminologyEntries.filter(\.isActive).count) 个启用词条")
                         .font(.caption)
                         .foregroundStyle(.secondary)

@@ -23,7 +23,6 @@ struct WeekTimelineGrid: View {
     private let axisHeaderHeight: CGFloat = 64
     private let monthBandHeight: CGFloat = 24
     private let cardHeight: CGFloat = 76
-    private let minimumDateColumnWidth: CGFloat = 96
     @State private var horizontalContentOffset: CGFloat = 0
     @State private var timelineContentGlobalMinX: CGFloat = 0
     @State private var headerViewportGlobalMinX: CGFloat = 0
@@ -45,7 +44,7 @@ struct WeekTimelineGrid: View {
 
     private var dateColumnWidth: CGFloat {
         guard timelineViewportWidth > 0 else { return 116 }
-        return max(minimumDateColumnWidth, timelineViewportWidth / CGFloat(WorkbenchViewport.visibleDayCount))
+        return timelineViewportWidth / CGFloat(WorkbenchViewport.visibleDayCount)
     }
 
     /// 按人员模式只展示工作台日历中可见的人员；未匹配到人员的会议只在混合模式查看。
@@ -267,11 +266,14 @@ struct WeekTimelineGrid: View {
             visibleWeekStartDate = targetDate
         }
 
+        let targetOffset = -CGFloat(startIndex) * dateColumnWidth
         if animated {
             withAnimation(.easeInOut(duration: 0.28)) {
+                horizontalContentOffset = targetOffset
                 proxy.scrollTo(dayAnchorID(for: targetDate), anchor: .leading)
             }
         } else {
+            horizontalContentOffset = targetOffset
             proxy.scrollTo(dayAnchorID(for: targetDate), anchor: .leading)
         }
     }
@@ -325,7 +327,7 @@ struct WeekTimelineGrid: View {
     }
 
     private func laneLabel(_ lane: WorkbenchLane) -> some View {
-            HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: "person.crop.circle.fill")
                 .font(.body)
                 .foregroundStyle(Color.accentColor)
@@ -482,7 +484,7 @@ struct WeekTimelineGrid: View {
     }
 
     private func rowHeight(for lane: WorkbenchLane, layout: LaneLayout) -> CGFloat {
-        layout.placements.isEmpty ? 54 : CGFloat(layout.trackCount) * cardHeight + 8
+        max(76, CGFloat(layout.trackCount) * cardHeight + 8)
     }
 
     private func records(for lane: WorkbenchLane) -> [WorkbenchRenderRecord] {

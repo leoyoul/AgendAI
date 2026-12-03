@@ -1,13 +1,21 @@
 import Foundation
 
+public enum TranscriptExportVersion: String, CaseIterable, Sendable {
+    case original
+    case corrected
+
+    public var displayName: String { self == .original ? "原始转写" : "修正后转写" }
+}
+
 public struct MarkdownExporter: Sendable {
     public init() {}
 
-    public func export(meeting: Meeting, segments: [TranscriptSegment]) -> String {
+    public func export(meeting: Meeting, segments: [TranscriptSegment], version: TranscriptExportVersion = .corrected) -> String {
         var lines: [String] = []
         lines.append("# \(meeting.title)")
         lines.append("")
         lines.append("- 会议ID：\(meeting.id)")
+        lines.append("- 文字版本：\(version.displayName)")
         lines.append("- 状态：\(meeting.status.rawValue)")
         lines.append("- 采集来源：\(meeting.captureSource.rawValue)")
         lines.append("- 创建时间：\(formatDate(meeting.createdAt))")
@@ -27,8 +35,8 @@ public struct MarkdownExporter: Sendable {
 
         for segment in segments.sorted(by: { $0.startMs < $1.startMs }) {
             let speaker = segment.personName ?? segment.speakerLabel
-            let marker = segment.isManual ? "（人工修正）" : ""
-            let text = segment.finalText.isEmpty ? segment.rawText : segment.finalText
+            let marker = segment.isManual && version == .corrected ? "（人工修正）" : ""
+            let text = version == .original ? segment.rawText : (segment.finalText.isEmpty ? segment.rawText : segment.finalText)
             let prefix = speaker == "未分配发言人" ? "" : "\(speaker)\(marker)："
             lines.append("- [\(formatTime(segment.startMs))-\(formatTime(segment.endMs))] \(prefix)\(text)")
         }

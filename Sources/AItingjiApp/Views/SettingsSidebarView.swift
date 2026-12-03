@@ -8,33 +8,57 @@ struct SettingsSidebarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onReturn) {
-                Label("返回应用", systemImage: "arrow.left")
+                SidebarNavigationLabel(title: "返回应用", systemImage: "arrow.left")
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
+                    .padding(.horizontal, 8)
+                    .frame(height: AppLayoutMetrics.Sidebar.navigationRowHeight)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
             .padding(.horizontal, 8)
             .padding(.top, 14)
             .padding(.bottom, 10)
 
+            Text("设置")
+                .font(AppTypography.brand)
+                .padding(.horizontal, 22)
+                .padding(.top, 12)
+                .padding(.bottom, 12)
+
             List(selection: $selection) {
                 Section("配置") {
-                    ForEach(WorkspaceDestination.settingsDestinations.filter { $0 != .archive && $0 != .debugLog }) { destination in
-                        Label(destination.title, systemImage: destination.systemImage)
-                            .tag(destination)
+                    ForEach([WorkspaceDestination.models]) { destination in
+                        settingsRow(destination)
                     }
                 }
-                Section("管理") {
-                    ForEach([WorkspaceDestination.archive, .debugLog]) { destination in
-                        Label(destination.title, systemImage: destination.systemImage)
-                            .tag(destination)
+                Section("会议资料") {
+                    ForEach([WorkspaceDestination.archive]) { destination in
+                        settingsRow(destination)
                     }
                 }
+                DisclosureGroup {
+                    ForEach([WorkspaceDestination.people, .vocabulary, .debugLog]) { destination in
+                        settingsRow(destination)
+                    }
+                } label: {
+                    Text("高级设置")
+                        .font(AppTypography.section)
+                        .foregroundStyle(.secondary)
+                }
+
             }
             .listStyle(.sidebar)
+            .controlSize(.regular)
+            .environment(\.defaultMinListRowHeight, AppLayoutMetrics.Sidebar.navigationRowHeight)
         }
-        .background(.regularMaterial)
+
+    }
+
+    private func settingsRow(_ destination: WorkspaceDestination) -> some View {
+        SidebarNavigationLabel(title: destination.title, systemImage: destination.systemImage)
+            .frame(height: AppLayoutMetrics.Sidebar.navigationRowHeight)
+            .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
+            .tag(destination)
     }
 }

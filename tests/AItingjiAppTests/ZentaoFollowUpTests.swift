@@ -31,10 +31,7 @@ struct ZentaoFollowUpTests {
         {"meetingID":"meeting-1","generatedAt":"2026-09-15T02:00:00Z","todos":[{"id":"todo-1","meetingID":"meeting-1","title":"整理评审资料","projectName":"平台项目","executionName":"整理评审资料","ownerName":"张三","plannedStart":"2026-09-16","plannedEnd":"2026-09-18","source":"action","status":"matched","projectID":"p-1","executionID":"e-1","ownerID":"u-1"}]}
         """
         let client = ZentaoMCPClient(responseGenerator: { _, _, _ in response })
-        let runtime = PiAgentRuntimeConfiguration(
-            workingDirectoryURL: FileManager.default.temporaryDirectory,
-            sessionDirectoryURL: FileManager.default.temporaryDirectory
-        )
+        let runtime = FileManager.default.temporaryDirectory
         let result = try await client.match(
             meeting: meeting,
             minutes: minutes,
@@ -60,7 +57,7 @@ struct ZentaoFollowUpTests {
         ```
         """
         let client = ZentaoMCPClient(responseGenerator: { _, _, _ in response })
-        let runtime = PiAgentRuntimeConfiguration(workingDirectoryURL: FileManager.default.temporaryDirectory, sessionDirectoryURL: FileManager.default.temporaryDirectory)
+        let runtime = FileManager.default.temporaryDirectory
         let result = try await client.match(
             meeting: meeting,
             minutes: makeMinutes(for: meeting),
@@ -82,7 +79,7 @@ struct ZentaoFollowUpTests {
         let meeting = makeMeeting()
         let response = "Claude requested permissions to use mcp__zentao__get_projects, but permission denied."
         let client = ZentaoMCPClient(responseGenerator: { _, _, _ in response })
-        let runtime = PiAgentRuntimeConfiguration(workingDirectoryURL: FileManager.default.temporaryDirectory, sessionDirectoryURL: FileManager.default.temporaryDirectory)
+        let runtime = FileManager.default.temporaryDirectory
 
         do {
             _ = try await client.match(
@@ -110,7 +107,7 @@ struct ZentaoFollowUpTests {
             "{\"meetingID\":\"meeting-1\",\"generatedAt\":\"2026-09-15T00:00:00Z\",\"todos\":[]}"
         ])
         let client = ZentaoMCPClient(responseGenerator: { _, _, _ in await queue.next() })
-        let runtime = PiAgentRuntimeConfiguration(workingDirectoryURL: FileManager.default.temporaryDirectory, sessionDirectoryURL: FileManager.default.temporaryDirectory)
+        let runtime = FileManager.default.temporaryDirectory
         let result = try await client.match(
             meeting: meeting,
             minutes: makeMinutes(for: meeting),
@@ -131,7 +128,7 @@ struct ZentaoFollowUpTests {
             await capture.set(options)
             return response
         })
-        let runtime = PiAgentRuntimeConfiguration(workingDirectoryURL: FileManager.default.temporaryDirectory, sessionDirectoryURL: FileManager.default.temporaryDirectory)
+        let runtime = FileManager.default.temporaryDirectory
         _ = try await client.match(
             meeting: meeting,
             minutes: makeMinutes(for: meeting),
@@ -158,7 +155,7 @@ struct ZentaoFollowUpTests {
             await capture.set(options)
             return response
         })
-        let runtime = PiAgentRuntimeConfiguration(workingDirectoryURL: FileManager.default.temporaryDirectory, sessionDirectoryURL: FileManager.default.temporaryDirectory)
+        let runtime = FileManager.default.temporaryDirectory
         let todo = ZentaoFollowUpTodo(
             id: "todo-1", meetingID: meeting.id, title: "整理评审资料", projectName: "平台项目",
             executionName: "整理评审资料", ownerName: "张三", plannedStart: "2026-09-16",

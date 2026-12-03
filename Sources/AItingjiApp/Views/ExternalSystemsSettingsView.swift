@@ -9,6 +9,7 @@ struct ExternalSystemsSettingsView: View {
 
     var body: some View {
         Form {
+            DingTalkSettingsView()
             Section {
                 Toggle("启用禅道", isOn: $draft.enabled)
                 TextField("禅道地址", text: $draft.baseURL)
@@ -68,13 +69,20 @@ struct ExternalSystemsSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .safeAreaInset(edge: .top, alignment: .leading) {
+            Text("外部系统")
+                .font(AppTypography.pageTitle)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+        }
         .padding(24)
         .navigationTitle("外部系统")
         .onAppear { draft = appState.zentaoConfiguration }
         .sheet(isPresented: $showingDiagnostic) {
             VStack(alignment: .leading, spacing: 14) {
                 Label("禅道 MCP 测试诊断", systemImage: "stethoscope")
-                    .font(.title2.bold())
+                    .font(AppTypography.pageTitle)
                 if let diagnostic = appState.zentaoMCPTestDiagnostic {
                     LabeledContent("原因", value: diagnostic.summary)
                     LabeledContent("执行阶段", value: diagnostic.phase)

@@ -3,7 +3,6 @@ import Foundation
 public enum WorkspaceDestination: Equatable, Hashable, Sendable {
     case calendar
     case workItemPool
-    case agentSettings
     case models
     case vocabulary
     case people

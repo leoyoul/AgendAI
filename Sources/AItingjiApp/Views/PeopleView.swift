@@ -9,7 +9,7 @@ struct PeopleView: View {
         VStack(alignment: .leading, spacing: 0) {
             libraryHeader
                 .padding(.horizontal, 24)
-                .padding(.vertical, 18)
+                .padding(.vertical, 16)
 
             Divider()
 
@@ -23,7 +23,9 @@ struct PeopleView: View {
                             .tag(person.id)
                     }
                 }
-                .frame(minWidth: 250, idealWidth: 300, maxWidth: 360)
+                .listStyle(.inset)
+                .environment(\.defaultMinListRowHeight, 48)
+                .frame(minWidth: 220, idealWidth: 260, maxWidth: 300)
 
                 Group {
                     if let person = selectedPerson {
@@ -48,13 +50,15 @@ struct PeopleView: View {
                 .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Divider()
-            Text(appState.libraryStatusMessage.isEmpty ? " " : appState.libraryStatusMessage)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 8)
+            if !appState.libraryStatusMessage.isEmpty {
+                Divider()
+                Text(appState.libraryStatusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 8)
+            }
         }
         .navigationTitle("人员配置")
         .onAppear {
@@ -68,9 +72,9 @@ struct PeopleView: View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("人员配置")
-                    .font(.title2.bold())
+                    .font(AppTypography.settingsTitle)
                 Text("\(appState.people.filter(\.isActive).count) 名启用人员")
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -95,8 +99,10 @@ private struct PersonLibraryRow: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: person.isActive ? "person.crop.circle.fill" : "person.crop.circle")
-                .foregroundStyle(person.isActive ? Color.accentColor : .secondary)
-                .font(.title3)
+                .font(AppTypography.sidebarIcon)
+                .foregroundStyle(person.isActive ? Color.secondary : Color.secondary.opacity(0.5))
+                .frame(width: AppLayoutMetrics.Sidebar.iconSlotWidth, height: 18)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(person.displayName)
                     .font(.body.weight(.medium))
@@ -104,32 +110,18 @@ private struct PersonLibraryRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                if !person.responsibilities.isEmpty {
-                    Text(person.responsibilities)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
             }
             Spacer(minLength: 4)
             if isCurrentUser {
-                Image(systemName: "checkmark.seal.fill")
-                    .foregroundStyle(.green)
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.tint)
                     .help("当前用户")
+                    .accessibilityLabel("当前用户")
             }
-            if person.isActive && person.isCalendarVisible {
-                Image(systemName: "calendar.badge.checkmark")
-                    .foregroundStyle(Color.accentColor)
-                    .help("显示在工作台日历")
-                    .accessibilityLabel("显示在工作台日历")
-            }
-            if !person.zentaoAccount.isEmpty {
-                Image(systemName: "link")
-                    .foregroundStyle(.secondary)
-                    .help("已映射禅道账号")
-            }
+
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
     }
 }
 
@@ -152,52 +144,66 @@ private struct PersonEditorView: View {
     }
 
     var body: some View {
-        Form {
-            Section("身份") {
-                TextField("姓名", text: $draft.displayName)
-                TextField("岗位", text: $draft.jobTitle)
-                TextField("角色标签", text: $rolesText)
-                Toggle("启用", isOn: $draft.isActive)
-                Toggle("在工作台日历显示", isOn: $draft.isCalendarVisible)
+        VStack(spacing: 0) {
+            Form {
+                Section("身份") {
+                    personField("姓名", text: $draft.displayName)
+                    personField("岗位", text: $draft.jobTitle)
+                    personField("角色标签", text: $rolesText)
+                    Toggle("启用", isOn: $draft.isActive)
+                    Toggle("设为当前用户", isOn: Binding(
+                        get: { appState.currentUserPersonID == draft.id },
+                        set: { isCurrent in
+                            _ = appState.setCurrentUserPerson(isCurrent ? draft.id : nil)
+                        }
+                    ))
                     .disabled(!draft.isActive)
-                    .help("仅启用且打开此选项的人员会出现在工作台按人员视图中。")
-                Toggle("设为当前用户", isOn: Binding(
-                    get: { appState.currentUserPersonID == draft.id },
-                    set: { isCurrent in
-                        _ = appState.setCurrentUserPerson(isCurrent ? draft.id : nil)
+                }
+
+                Section("称呼") {
+                    personField("简称与其他称呼", text: $aliasesText)
+                }
+
+                Section("职责") {
+                    TextEditor(text: $draft.responsibilities)
+                        .font(.body)
+                        .frame(height: 88)
+                        .scrollContentBackground(.hidden)
+                        .overlay(alignment: .topLeading) {
+                            if draft.responsibilities.isEmpty {
+                                Text("描述此人负责的业务、项目或交付范围")
+                                    .font(.body)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.top, 8)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .accessibilityLabel("职责说明")
+                }
+
+                Section("本地资料") {
+                    LabeledContent("声纹样本") {
+                        Text("\(sampleCount) 个")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                     }
-                ))
-                .disabled(!draft.isActive)
+                }
             }
+            .formStyle(.grouped)
+            .font(.body)
+            .controlSize(.regular)
+            .scrollContentBackground(.hidden)
 
-            Section("称呼") {
-                TextField("简称与其他称呼", text: $aliasesText)
-            }
-
-            Section("职责") {
-                TextField(
-                    "描述此人负责的业务、项目或交付范围",
-                    text: $draft.responsibilities,
-                    axis: .vertical
-                )
-                .lineLimit(3...8)
-            }
-
-            Section("禅道映射") {
-                TextField("禅道账号", text: $draft.zentaoAccount)
-                TextField("禅道用户 ID", text: $draft.zentaoUserID)
-            }
-
-            Section("本地资料") {
-                LabeledContent("声纹样本", value: "\(sampleCount) 个")
-            }
-
+            Divider()
             HStack {
                 Button(role: .destructive) {
                     showsDeleteConfirmation = true
                 } label: {
                     Label("删除", systemImage: "trash")
                 }
+                .buttonStyle(.bordered)
                 Spacer()
                 Button {
                     draft.aliases = Self.parseList(aliasesText)
@@ -209,19 +215,31 @@ private struct PersonEditorView: View {
                         rolesText = persisted.roleTags.joined(separator: "、")
                     }
                 } label: {
-                    Label("保存", systemImage: "square.and.arrow.down")
+                    Label("保存", systemImage: "checkmark")
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut("s", modifiers: .command)
             }
+            .font(.body)
+            .controlSize(.regular)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
-        .formStyle(.grouped)
-        .padding(16)
         .alert("删除人员“\(draft.displayName)”？", isPresented: $showsDeleteConfirmation) {
             Button("删除", role: .destructive, action: onDelete)
             Button("取消", role: .cancel) {}
         } message: {
             Text("人员资料和声纹样本将被删除，已有会议转写不会改动。")
+        }
+    }
+
+    private func personField(_ title: String, text: Binding<String>) -> some View {
+        LabeledContent(title) {
+            TextField(title, text: text)
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: 420)
         }
     }
 

@@ -39,7 +39,6 @@ struct SidebarNavigationButtonStyle: ButtonStyle {
     }
 
     private var foregroundColor: Color {
-        if isSelected { return .accentColor }
         if isSecondary { return .secondary }
         return .primary
     }

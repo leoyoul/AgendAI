@@ -5,6 +5,7 @@ import SwiftUI
 struct RecordingControlsView: View {
     @Environment(AppState.self) private var appState
     let meetingID: Meeting.ID
+    let onImportAudio: () -> Void
 
     var body: some View {
         @Bindable var appState = appState
@@ -14,23 +15,23 @@ struct RecordingControlsView: View {
             state: isAnotherMeetingRecording ? .idle : appState.recordingStartupState
         )
         let isContentLocked = appState.isMeetingContentLocked(meetingID)
-        let safeInputLevel = normalizedInputLevel(appState.inputLevel)
+        let hasSavedRecording = appState.meetings.first(where: { $0.id == meetingID })?.audioFilePath != nil
+        let statusText = control.state == .idle && hasSavedRecording ? "录音已保存" : control.statusText
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("录音控制", systemImage: "waveform")
-                    .font(.title2.bold())
-                Text(control.statusText)
-                    .font(.caption.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(statusColor(for: control.state).opacity(0.12), in: Capsule())
-                    .foregroundStyle(statusColor(for: control.state))
-                Spacer()
-                Text(appState.statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Label("录音控制", systemImage: "waveform")
+                        .font(.headline)
+                    Text(statusText)
+                        .font(.caption.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(statusColor(for: control.state).opacity(0.12), in: Capsule())
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+
             }
 
             if let error = appState.recordingStartupError {
@@ -54,7 +55,7 @@ struct RecordingControlsView: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 12) {
                     Picker("采集来源", selection: $appState.selectedCaptureSource) {
                         ForEach(CaptureSource.recordingPickerSources, id: \.self) { source in
                             Text(source.displayName).tag(source)
@@ -63,36 +64,36 @@ struct RecordingControlsView: View {
                     .onChange(of: appState.selectedCaptureSource) { _, newValue in
                         appState.updateSelectedCaptureSource(newValue)
                     }
-                    .frame(width: 260)
+                    .frame(maxWidth: .infinity)
                     .disabled(isContentLocked || !appState.isPersistenceAvailable || appState.hasActiveRecording)
 
                     if selectedSourceIncludesMicrophone {
-                        Picker("麦克风", selection: $appState.selectedMicrophoneDeviceID) {
-                            ForEach(appState.microphoneDevices) { device in
-                                Text(device.name).tag(device.id)
+                        HStack(spacing: 8) {
+                            Picker("麦克风", selection: $appState.selectedMicrophoneDeviceID) {
+                                ForEach(appState.microphoneDevices) { device in
+                                    Text(device.name).tag(device.id)
+                                }
                             }
-                        }
-                        .onChange(of: appState.selectedMicrophoneDeviceID) { _, newValue in
-                            appState.updateSelectedMicrophoneDevice(newValue)
-                        }
-                        .frame(width: 280)
-                        .disabled(
-                            appState.microphoneDevices.isEmpty
-                                || isContentLocked
-                                || !appState.isPersistenceAvailable
-                                || appState.hasActiveRecording
-                        )
+                            .onChange(of: appState.selectedMicrophoneDeviceID) { _, newValue in
+                                appState.updateSelectedMicrophoneDevice(newValue)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .disabled(
+                                appState.microphoneDevices.isEmpty
+                                    || isContentLocked
+                                    || !appState.isPersistenceAvailable
+                                    || appState.hasActiveRecording
+                            )
 
-                        Button {
-                            appState.refreshMicrophoneDevices()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
+                            Button {
+                                appState.refreshMicrophoneDevices()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .help("刷新麦克风设备")
+                            .disabled(isContentLocked || appState.hasActiveRecording)
                         }
-                        .help("刷新麦克风设备")
-                        .disabled(isContentLocked || appState.hasActiveRecording)
                     }
-
-                    Spacer()
                 }
 
                 if selectedSourceIncludesMicrophone,
@@ -102,14 +103,14 @@ struct RecordingControlsView: View {
                         .foregroundStyle(.orange)
                 }
 
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
                     Button {
                         appState.startRecordingPreview()
                     } label: {
                         Label(control.primaryActionTitle, systemImage: control.primaryActionSystemImage)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
+                    .appPrimaryAction()
+                    .controlSize(.large)
                     .disabled(
                         !control.canStartOrResume
                             || isAnotherMeetingRecording
@@ -117,6 +118,26 @@ struct RecordingControlsView: View {
                             || !appState.isPersistenceAvailable
                             || appState.isCaptureTransitioning
                     )
+
+                    if let meeting = appState.meetings.first(where: { $0.id == meetingID }),
+                       meeting.status == .draft,
+                       !meeting.isArchived,
+                       meeting.audioFilePath == nil,
+                       appState.segmentsByMeeting[meetingID, default: []].isEmpty,
+                       !appState.hasActiveAudioImport {
+                        Button(action: onImportAudio) {
+                            Label("导入录音", systemImage: "waveform.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!appState.isPersistenceAvailable || appState.hasActiveRecording)
+                    }
+
+                    if isCurrentRecording && control.canCancelStartup {
+                        Button("取消", systemImage: "xmark.circle") {
+                            appState.cancelRecordingStartup()
+                        }
+                        .help("取消本次启动，保留已有录音")
+                    }
 
                     Button {
                         appState.pauseRecordingPreview()
@@ -154,9 +175,11 @@ struct RecordingControlsView: View {
                             Label("模拟转写一次", systemImage: "text.badge.plus")
                         }
                     } label: {
-                        Label("调试", systemImage: "ellipsis.circle")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .buttonStyle(.bordered)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("调试")
                     .help("调试录音后的转写流程")
                     .disabled(
                         isContentLocked
@@ -169,19 +192,13 @@ struct RecordingControlsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("输入音量")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(Int(safeInputLevel * 100))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                ProgressView(value: safeInputLevel)
-                    .tint(.green)
+            RecordingInputMeter()
+            DisclosureGroup("最近操作") {
+                Text(appState.statusMessage)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
+            .font(.caption)
+
         }
         .panelStyle()
     }
@@ -205,11 +222,22 @@ struct RecordingControlsView: View {
         }
     }
 
-    private func normalizedInputLevel(_ value: Double) -> Double {
-        guard value.isFinite else {
-            return 0
+}
+
+private struct RecordingInputMeter: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        let level = appState.inputLevel.isFinite ? min(max(appState.inputLevel, 0), 1) : 0
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("输入音量")
+                Spacer()
+                Text("\(Int(level * 100))%").monospacedDigit()
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            ProgressView(value: level).tint(.green)
         }
-        return min(max(value, 0), 1)
     }
 }
 

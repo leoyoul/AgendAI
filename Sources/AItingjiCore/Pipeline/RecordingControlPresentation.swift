@@ -27,6 +27,8 @@ public struct RecordingControlPresentation: Equatable, Sendable {
         state == .idle || state == .failed || state == .paused
     }
 
+    public var canCancelStartup: Bool { state == .starting }
+
     public var canPause: Bool {
         state == .recording
     }

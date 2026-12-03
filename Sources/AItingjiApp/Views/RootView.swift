@@ -6,7 +6,7 @@ struct RootView: View {
     @Environment(AppState.self) private var appState
     @Bindable var updateCoordinator: AppUpdateCoordinator
     @State private var navigation = MeetingWorkspaceNavigation(displayedWeekDate: Date())
-    @State private var settingsSelection: WorkspaceDestination = .agentSettings
+    @State private var settingsSelection: WorkspaceDestination = .models
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var didRestoreSidebar = false
     @State private var didApplyLaunchDefaults = false
@@ -25,16 +25,19 @@ struct RootView: View {
                     onCreateMeeting: createMeeting,
                     onArchiveMeeting: archiveMeeting
                 )
-                .navigationSplitViewColumnWidth(min: 232, ideal: 252, max: 280)
+                .navigationSplitViewColumnWidth(min: 232, ideal: 272, max: 320)
             }
         } detail: {
             if navigation.destination == .settings {
                 settingsDetail
+                    .background(AppSurface.canvas)
             } else {
                 MeetingWorkspaceView(
                     navigation: $navigation,
-                    onSelectMeeting: openMeeting
+                    onSelectMeeting: openMeeting,
+                    onOpenModelSettings: openModelSettings
                 )
+                .background(AppSurface.canvas)
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -42,6 +45,9 @@ struct RootView: View {
         .onChange(of: navigation.detailMeetingID, initial: true) { _, meetingID in
             guard let meetingID else { return }
             _ = appState.selectMeeting(meetingID)
+        }
+        .onChange(of: appState.requestedMeetingID) { _, id in
+            if let id { openMeeting(id); appState.requestedMeetingID = nil }
         }
         .onAppear {
             applyLaunchDefaultsIfNeeded()
@@ -73,10 +79,6 @@ struct RootView: View {
         switch settingsSelection {
         case .models:
             ModelSettingsView()
-        case .agentSettings:
-            AgentSettingsView()
-        case .knowledgeBase:
-            KnowledgeBaseSettingsView()
         case .vocabulary:
             VocabularyView()
         case .people:
@@ -89,9 +91,7 @@ struct RootView: View {
             )
         case .debugLog:
             DebugLogView()
-        case .externalSystems:
-            ExternalSystemsSettingsView()
-        case .calendar, .meeting, .settings:
+        case .calendar, .meeting, .settings, .knowledgeBase, .externalSystems:
             EmptyView()
         case .workItemPool:
             EmptyView()
@@ -113,6 +113,11 @@ struct RootView: View {
         } else {
             navigation.leaveSettings()
         }
+    }
+
+    private func openModelSettings() {
+        settingsSelection = .models
+        navigation.enterSettings()
     }
 
     private func openArchivedMeeting(_ meetingID: Meeting.ID) {

@@ -14,7 +14,9 @@ struct KnowledgeBaseSettingsView: View {
                 serviceConfiguration
                 knowledgeBaseSelection
             }
+            .frame(maxWidth: 960, alignment: .leading)
             .padding(28)
+            .frame(maxWidth: .infinity)
         }
         .navigationTitle("知识库")
         .onAppear { draft = appState.knowledgeBaseConfiguration }
@@ -28,7 +30,7 @@ struct KnowledgeBaseSettingsView: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 7) {
                 Text("知识库")
-                    .font(.largeTitle.bold())
+                    .font(AppTypography.pageTitle)
                 Text("配置 Dify 服务，并选择会议 Agent 可以联动检索的知识库。")
                     .foregroundStyle(.secondary)
             }
@@ -43,7 +45,7 @@ struct KnowledgeBaseSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("Dify 服务 API", systemImage: "network")
-                    .font(.title2.bold())
+                    .font(.headline)
                 Spacer()
                 Toggle("启用", isOn: $draft.enabled)
                     .toggleStyle(.switch)
@@ -98,7 +100,7 @@ struct KnowledgeBaseSettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Agent 可用知识库", systemImage: "books.vertical")
-                    .font(.title2.bold())
+                    .font(.headline)
                 Spacer()
                 Text("已选 \(draft.selectedKnowledgeBaseIDs.count) / \(draft.knowledgeBases.count)")
                     .font(.caption.monospacedDigit())

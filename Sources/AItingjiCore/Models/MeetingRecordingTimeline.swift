@@ -54,7 +54,10 @@ public enum MeetingRecordingTimeline {
             return recovered
         }
 
-        let end = max(endDate, startedAt)
+        // 累计音频时长不包含暂停间隔，不能缩短已经持久化的实际时间线。
+        let latestIntervalEnd = recovered.recordingIntervals.compactMap(\.endedAt).max() ?? startedAt
+        let latestIntervalStart = recovered.recordingIntervals.map(\.startedAt).max() ?? startedAt
+        let end = max(endDate, startedAt, recovered.endedAt ?? startedAt, latestIntervalEnd, latestIntervalStart)
         if recovered.recordingIntervals.isEmpty {
             recovered.recordingIntervals = [
                 MeetingRecordingInterval(
@@ -74,7 +77,7 @@ public enum MeetingRecordingTimeline {
             }
         }
         recovered.endedAt = end
-        if recovered.status == .recording {
+        if recovered.status == .recording || recovered.status == .paused {
             recovered.status = .failed
         }
         return recovered

@@ -10,28 +10,21 @@ struct SidebarNavigationGroup: View {
 
     var body: some View {
         VStack(spacing: AppLayoutMetrics.Sidebar.navigationRowSpacing) {
-            SidebarNavigationRow(
-                title: "新建会议",
-                systemImage: "plus",
-                isSelected: false,
-                isSecondary: true,
-                isEnabled: isPersistenceAvailable,
-                action: onCreateMeeting
-            )
+            Button(action: onCreateMeeting) {
+                Label("新建会议", systemImage: "plus")
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 26)
+            }
+            .appPrimaryAction()
+            .controlSize(.large)
+            .disabled(!isPersistenceAvailable)
+            .padding(.bottom, 10)
 
             SidebarNavigationRow(
-                title: "工作台",
-                systemImage: WorkspaceDestination.calendar.systemImage,
+                title: "会议",
+                systemImage: "list.bullet.rectangle",
                 isSelected: selectedDestination == .calendar,
                 action: { onSelectDestination(.calendar) }
-            )
-
-            SidebarNavigationRow(
-                title: "待办任务池",
-                systemImage: WorkspaceDestination.workItemPool.systemImage,
-                badge: pendingWorkItemCount,
-                isSelected: selectedDestination == .workItemPool,
-                action: { onSelectDestination(.workItemPool) }
             )
 
             SidebarNavigationRow(
@@ -43,7 +36,6 @@ struct SidebarNavigationGroup: View {
         }
         .padding(.horizontal, AppLayoutMetrics.Sidebar.horizontalPadding)
         .frame(maxWidth: .infinity)
-        .frame(height: AppLayoutMetrics.Sidebar.navigationGroupHeight)
     }
 }
 
@@ -86,7 +78,7 @@ private struct SidebarNavigationRow: View {
                 if let badge, badge > 0 {
                     Text("\(badge)")
                         .font(AppTypography.workbenchControl.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(.orange.opacity(0.14), in: Capsule())

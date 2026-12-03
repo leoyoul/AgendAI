@@ -1,22 +1,23 @@
 import AItingjiCore
 import AppKit
 import AVFoundation
-import Combine
+import Observation
 import SwiftUI
 
 struct MeetingAudioPlaybackView: View {
     @Environment(AppState.self) private var appState
     let meeting: Meeting
-    @StateObject private var player = MeetingAudioPlaybackController()
+    @Environment(MeetingAudioPlaybackController.self) private var player
     @State private var showingStopConfirmation = false
+    @State private var showsSeparateTracks = false
+    @State private var files: [MeetingAudioFile] = []
+    @State private var isLoadingFiles = true
 
     var body: some View {
-        let files = audioFiles(for: meeting)
-
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("录音回放", systemImage: "waveform.circle")
-                    .font(.title2.bold())
+                    .font(.headline)
                 Spacer()
                 if let error = player.errorMessage {
                     Text(error)
@@ -34,11 +35,12 @@ struct MeetingAudioPlaybackView: View {
                     Button {
                         appState.retranscribeSelectedMeetingFromRecording()
                     } label: {
-                        Label("按原始轨重新转写", systemImage: "arrow.triangle.2.circlepath")
+                        Label("重新转写", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .disabled(
                         meeting.audioFilePath == nil
                             || appState.isPostprocessingSelectedMeeting
+                            || appState.isMeetingAudioImporting(meeting.id)
                             || appState.hasActiveRecording
                             || !appState.isPersistenceAvailable
                             || appState.isCaptureTransitioning
@@ -46,22 +48,40 @@ struct MeetingAudioPlaybackView: View {
                 }
             }
 
-            if files.isEmpty {
+            if isLoadingFiles {
+                ProgressView("读取录音信息…").controlSize(.small)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+            } else if files.isEmpty {
                 ContentUnavailableView("暂无录音文件", systemImage: "waveform.slash")
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
                 VStack(spacing: 10) {
-                    ForEach(files) { file in
-                        MeetingAudioFileRow(file: file, meetingTitle: meeting.title, player: player)
+                    if let mainFile = files.first {
+                        MeetingAudioFileRow(file: mainFile, meetingTitle: meeting.title, player: player)
+                    }
+                    if files.count > 1 {
+                        DisclosureGroup("分轨录音（\(files.count - 1)）", isExpanded: $showsSeparateTracks) {
+                            ForEach(Array(files.dropFirst())) { file in
+                                Divider()
+                                MeetingAudioFileRow(file: file, meetingTitle: meeting.title, player: player)
+                            }
+                        }
+                        .font(.callout)
                     }
                 }
             }
         }
         .panelStyle()
-        .onChange(of: meeting.id) { _, _ in
-            player.stop()
+        .task(id: meeting) {
+            let currentMeeting = meeting
+            let loaded = await Task.detached(priority: .userInitiated) {
+                Self.audioFiles(for: currentMeeting)
+            }.value
+            guard !Task.isCancelled else { return }
+            files = loaded
+            isLoadingFiles = false
         }
-        .onDisappear {
+        .onChange(of: meeting.id) { _, _ in
             player.stop()
         }
         .confirmationDialog(
@@ -78,15 +98,19 @@ struct MeetingAudioPlaybackView: View {
         }
     }
 
-    private func audioFiles(for meeting: Meeting) -> [MeetingAudioFile] {
-        [
+    nonisolated private static func audioFiles(for meeting: Meeting) -> [MeetingAudioFile] {
+        let files = [
             makeFile(id: "mixed", title: "完整录音", systemImage: "waveform", path: meeting.audioFilePath),
             makeFile(id: "microphone", title: "麦克风轨", systemImage: "mic", path: meeting.microphoneAudioFilePath),
             makeFile(id: "computer", title: "电脑音频轨", systemImage: "speaker.wave.2", path: meeting.computerAudioFilePath)
         ].compactMap { $0 }
+        guard meeting.captureSource != .imported else {
+            return files.filter { $0.title == "完整录音" }
+        }
+        return files
     }
 
-    private func makeFile(id: String, title: String, systemImage: String, path: String?) -> MeetingAudioFile? {
+    nonisolated private static func makeFile(id: String, title: String, systemImage: String, path: String?) -> MeetingAudioFile? {
         guard let path, !path.isEmpty else {
             return nil
         }
@@ -110,7 +134,7 @@ private struct MeetingAudioFileRow: View {
     @Environment(AppState.self) private var appState
     let file: MeetingAudioFile
     let meetingTitle: String
-    @ObservedObject var player: MeetingAudioPlaybackController
+    let player: MeetingAudioPlaybackController
 
     var body: some View {
         let isCurrent = player.currentFileID == file.id
@@ -121,9 +145,8 @@ private struct MeetingAudioFileRow: View {
             HStack(alignment: .center, spacing: 10) {
                 Label(file.title, systemImage: file.systemImage)
                     .font(.headline)
-                Text(file.exists ? file.summary : "文件不存在")
-                    .font(.caption)
-                    .foregroundStyle(file.exists ? Color.secondary : Color.red)
+                    .help(file.url.path)
+
                 Spacer()
                 Button {
                     player.toggle(file)
@@ -131,6 +154,9 @@ private struct MeetingAudioFileRow: View {
                     Label(player.actionTitle(for: file), systemImage: player.actionIcon(for: file))
                 }
                 .disabled(!file.exists)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help(player.actionTitle(for: file))
 
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([file.url])
@@ -138,6 +164,9 @@ private struct MeetingAudioFileRow: View {
                     Label("显示", systemImage: "folder")
                 }
                 .disabled(!file.exists)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help("在访达中显示")
 
                 Button {
                     appState.exportMeetingAudioFile(
@@ -149,7 +178,14 @@ private struct MeetingAudioFileRow: View {
                     Label("导出", systemImage: "square.and.arrow.down")
                 }
                 .disabled(!file.exists)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help("导出录音")
             }
+
+            Text(file.exists ? file.summary : "文件不存在")
+                .font(.caption)
+                .foregroundStyle(file.exists ? Color.secondary : Color.red)
 
             HStack(spacing: 10) {
                 Text(formatTime(currentTime))
@@ -170,15 +206,9 @@ private struct MeetingAudioFileRow: View {
                     .frame(width: 46, alignment: .leading)
             }
 
-            Text(file.url.path)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
+
         }
-        .padding()
-        .background(.background, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 8)
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
@@ -190,7 +220,7 @@ private struct MeetingAudioFileRow: View {
     }
 }
 
-fileprivate struct MeetingAudioFile: Identifiable, Equatable {
+struct MeetingAudioFile: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let systemImage: String
@@ -222,15 +252,33 @@ fileprivate struct MeetingAudioFile: Identifiable, Equatable {
 }
 
 @MainActor
-fileprivate final class MeetingAudioPlaybackController: ObservableObject {
-    @Published private(set) var currentFileID: String?
-    @Published private(set) var isPlaying = false
-    @Published var currentTime: TimeInterval = 0
-    @Published private(set) var duration: TimeInterval = 0
-    @Published var errorMessage: String?
+@Observable
+final class MeetingAudioPlaybackController {
+    private(set) var currentFileID: String?
+    private(set) var isPlaying = false
+    var currentTime: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
+    var errorMessage: String?
 
     private var audioPlayer: AVAudioPlayer?
     private var timer: Timer?
+
+    func play(meeting: Meeting, at time: TimeInterval) {
+        guard let path = meeting.audioFilePath else {
+            errorMessage = "当前会议没有保存的录音。"
+            return
+        }
+        let file = MeetingAudioFile(id: "mixed-\(path)", title: "完整录音", systemImage: "waveform", url: URL(fileURLWithPath: path), exists: FileManager.default.fileExists(atPath: path), byteCount: nil, duration: nil)
+        if currentFileID != file.id || audioPlayer == nil { load(file) }
+        guard let audioPlayer else { return }
+        seek(to: time)
+        guard audioPlayer.play() else {
+            errorMessage = "录音无法播放，请检查文件是否完整。"
+            return
+        }
+        isPlaying = true
+        startTimer()
+    }
 
     func toggle(_ file: MeetingAudioFile) {
         if currentFileID != file.id || audioPlayer == nil {
@@ -243,7 +291,10 @@ fileprivate final class MeetingAudioPlaybackController: ObservableObject {
             pause()
         } else {
             errorMessage = nil
-            audioPlayer.play()
+            guard audioPlayer.play() else {
+                errorMessage = "录音无法播放，请检查文件是否完整。"
+                return
+            }
             isPlaying = true
             startTimer()
         }

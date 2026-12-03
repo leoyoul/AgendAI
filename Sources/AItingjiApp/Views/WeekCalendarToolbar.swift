@@ -20,24 +20,22 @@ struct WeekCalendarToolbar: View {
                 Spacer(minLength: AppLayoutMetrics.Workbench.toolbarGroupSpacing)
                 toolbarActions
             }
-            .frame(height: AppLayoutMetrics.Workbench.controlHeight)
 
             HStack(alignment: .center, spacing: AppLayoutMetrics.Workbench.controlSpacing) {
                 toolbarControls
-                Divider()
-                    .frame(height: AppLayoutMetrics.Workbench.toolbarDividerHeight)
+                Spacer(minLength: AppLayoutMetrics.Workbench.toolbarGroupSpacing)
                 toolbarLegend
-                Spacer(minLength: 0)
             }
-            .frame(height: AppLayoutMetrics.Workbench.controlHeight)
+            .padding(8)
+            .modifier(AppGlassSurface(cornerRadius: 12))
         }
         .padding(.horizontal, AppLayoutMetrics.Workbench.toolbarHorizontalPadding)
         .padding(.vertical, AppLayoutMetrics.Workbench.toolbarVerticalPadding)
-        .background(.bar)
+
     }
 
     private var titleRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: AppLayoutMetrics.Workbench.toolbarGroupSpacing) {
+        VStack(alignment: .leading, spacing: 4) {
             Text("个人工作台")
                 .font(AppTypography.workbenchTitle)
                 .lineLimit(1)
@@ -52,7 +50,7 @@ struct WeekCalendarToolbar: View {
     private var toolbarActions: some View {
         HStack(alignment: .center, spacing: AppLayoutMetrics.Workbench.toolbarActionSpacing) {
             Button("今天", action: onToday)
-                .buttonStyle(WorkbenchToolbarButtonStyle(emphasis: .neutral))
+                .buttonStyle(.bordered)
                 .keyboardShortcut("0", modifiers: [.command, .option])
                 .help("回到今天")
 
@@ -61,7 +59,8 @@ struct WeekCalendarToolbar: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
-            .buttonStyle(WorkbenchToolbarButtonStyle(emphasis: .prominent))
+            .appPrimaryAction()
+            .controlSize(.large)
         }
     }
 
@@ -74,17 +73,14 @@ struct WeekCalendarToolbar: View {
     }
 
     private var axisPicker: some View {
-        segmentedControl(width: 150) {
+        Picker("纵轴模式", selection: $laneMode) {
             ForEach(WorkbenchLaneMode.allCases, id: \.self) { mode in
-                Button {
-                    laneMode = mode
-                } label: {
-                    segmentLabel(mode.displayName, isSelected: laneMode == mode)
-                }
-                .buttonStyle(.plain)
+                Text(mode.displayName).tag(mode)
             }
         }
-        .accessibilityLabel("纵轴模式")
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 150)
     }
 
     private var toolbarLegend: some View {
@@ -100,23 +96,24 @@ struct WeekCalendarToolbar: View {
     }
 
     private var quarterPicker: some View {
-        segmentedControl(width: 132) {
+        Picker("季度切换", selection: Binding(
+            get: { quarter.number },
+            set: { number in
+                let year = calendar.component(.year, from: quarter.interval.start)
+                guard let targetDate = calendar.date(
+                    from: DateComponents(year: year, month: (number - 1) * 3 + 1, day: 1)
+                ) else { return }
+                onQuarterChange(targetDate)
+                displayedQuarterDate = targetDate
+            }
+        )) {
             ForEach(1...4, id: \.self) { number in
-                Button {
-                    let year = calendar.component(.year, from: quarter.interval.start)
-                    let targetDate = calendar.date(
-                        from: DateComponents(year: year, month: (number - 1) * 3 + 1, day: 1)
-                    ) ?? displayedQuarterDate
-                    onQuarterChange(targetDate)
-                    displayedQuarterDate = targetDate
-                } label: {
-                    segmentLabel("Q\(number)", isSelected: quarter.number == number)
-                }
-                .buttonStyle(.plain)
+                Text("Q\(number)").tag(number)
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("季度切换")
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 132)
     }
 
     private var filterMenu: some View {
@@ -170,33 +167,6 @@ struct WeekCalendarToolbar: View {
         .frame(width: 104, height: AppLayoutMetrics.Workbench.controlHeight)
         .fixedSize()
         .help("筛选工作台任务")
-    }
-
-    private func segmentedControl<Content: View>(
-        width: CGFloat,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        HStack(spacing: AppLayoutMetrics.Workbench.segmentSpacing) {
-            content()
-        }
-        .padding(AppLayoutMetrics.Workbench.segmentedControlPadding)
-        .frame(width: width, height: AppLayoutMetrics.Workbench.controlHeight)
-        .background(
-            Color.primary.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: AppLayoutMetrics.Workbench.controlCornerRadius)
-        )
-    }
-
-    private func segmentLabel(_ title: String, isSelected: Bool) -> some View {
-        Text(title)
-            .font(AppTypography.workbenchControl.weight(isSelected ? .semibold : .regular))
-            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: AppLayoutMetrics.Workbench.controlCornerRadius - 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: AppLayoutMetrics.Workbench.controlCornerRadius - 1))
     }
 
     private var hasActiveFilter: Bool {
@@ -261,28 +231,5 @@ struct WeekCalendarToolbar: View {
     private func monthDayText(_ date: Date) -> String {
         let components = calendar.dateComponents([.month, .day], from: date)
         return "\(components.month ?? 0)月\(components.day ?? 0)日"
-    }
-}
-
-private enum WorkbenchToolbarButtonEmphasis {
-    case neutral
-    case prominent
-}
-
-private struct WorkbenchToolbarButtonStyle: ButtonStyle {
-    let emphasis: WorkbenchToolbarButtonEmphasis
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(AppTypography.workbenchControl)
-            .foregroundStyle(emphasis == .prominent ? Color.white : Color.primary)
-            .padding(.horizontal, AppLayoutMetrics.Workbench.controlHorizontalPadding)
-            .frame(height: AppLayoutMetrics.Workbench.controlHeight)
-            .background(
-                emphasis == .prominent ? Color.accentColor : Color.primary.opacity(0.08),
-                in: RoundedRectangle(cornerRadius: AppLayoutMetrics.Workbench.controlCornerRadius)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: AppLayoutMetrics.Workbench.controlCornerRadius))
-            .opacity(configuration.isPressed ? 0.76 : 1)
     }
 }

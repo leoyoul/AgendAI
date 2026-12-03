@@ -17,7 +17,8 @@ struct MeetingListView: View {
                     isHighlighted: meeting.id == highlightedMeetingID,
                     activity: MeetingSidebarActivityPresentation(
                         isRecording: appState.isMeetingRecording(meeting.id),
-                        isPostprocessing: appState.isMeetingMinutesActive(meeting.id),
+                        isPostprocessing: appState.isMeetingMinutesActive(meeting.id)
+                            || appState.isMeetingAudioImporting(meeting.id),
                         isRecentlyCompleted: appState.recentlyCompletedMeetingIDs.contains(meeting.id)
                     ),
                     isMutationLocked: appState.isMeetingProtectedFromMutation(meeting.id)
@@ -38,7 +39,7 @@ struct MeetingListView: View {
                 ContentUnavailableView(
                     searchText.isEmpty ? "暂无会议" : "没有匹配的会议",
                     systemImage: searchText.isEmpty ? "calendar" : "magnifyingglass",
-                    description: searchText.isEmpty ? nil : Text("尝试搜索会议标题或状态")
+                    description: searchText.isEmpty ? nil : Text("搜索标题、转写、笔记或纪要")
                 )
                 .listRowBackground(Color.clear)
             }
@@ -57,11 +58,7 @@ struct MeetingListView: View {
     private var filteredMeetings: [Meeting] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return appState.visibleMeetings }
-        return appState.visibleMeetings.filter { meeting in
-            meeting.title.localizedCaseInsensitiveContains(query)
-                || meeting.status.displayName.localizedCaseInsensitiveContains(query)
-                || meeting.captureSource.displayName.localizedCaseInsensitiveContains(query)
-        }
+        return appState.searchMeetings(query: query)
     }
 }
 
@@ -78,33 +75,35 @@ private struct MeetingSidebarRow: View {
     @State private var hoverGeneration = UUID()
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            activityIndicator
-                .frame(width: AppLayoutMetrics.Sidebar.iconSlotWidth, height: 24)
+        Button(action: onSelect) {
+            HStack(alignment: .top, spacing: 8) {
+                activityIndicator
 
-            Button(action: onSelect) {
                 VStack(alignment: .leading, spacing: AppLayoutMetrics.Sidebar.meetingContentSpacing) {
                     Text(meeting.title)
                         .font(AppTypography.meetingTitle)
+                        .foregroundStyle(.primary)
                         .lineLimit(2)
-                        .lineSpacing(1)
+                        .lineSpacing(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         Text(listTime)
+                            .fixedSize()
                         Text("·")
-                        Text("\(meeting.status.displayName) · \(meeting.captureSource.displayName)")
+                        Text(meeting.status.displayName)
+                            .lineLimit(1)
                     }
-                        .font(AppTypography.meetingMetadata)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    .font(AppTypography.meetingMetadata)
+                    .foregroundStyle(.secondary)
+                    .padding(.trailing, AppLayoutMetrics.Sidebar.archiveButtonSize)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help(meeting.title)
-            .accessibilityLabel("会议：\(meeting.title)")
-
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(meeting.title)\n\(meeting.captureSource.displayName)")
+        .accessibilityLabel("会议：\(meeting.title)，\(listTime)，\(meeting.status.displayName)，\(meeting.captureSource.displayName)")
+        .overlay(alignment: .bottomTrailing) {
             Button(action: onArchive) {
                 Image(systemName: "archivebox")
                     .frame(
@@ -180,7 +179,7 @@ private struct MeetingSidebarRow: View {
 
     private var listTime: String {
         (meeting.startedAt ?? meeting.createdAt).formatted(
-            Date.FormatStyle.dateTime.year().month().day().hour().minute()
+            Date.FormatStyle.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()
         )
     }
 }

@@ -135,7 +135,7 @@ struct AppStateMeetingSelectionTests {
         reopened.close()
     }
 
-    @Test("legacy unscheduled work items are recovered into the task pool")
+    @Test("unscheduled inbox items retain execution state without invented dates")
     func unscheduledWorkItemsBecomePendingConfirmation() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("tinglan-work-item-pool-\(UUID().uuidString)", isDirectory: true)
@@ -147,7 +147,8 @@ struct AppStateMeetingSelectionTests {
             id: "legacy-unscheduled",
             title: "补充截止日期",
             ownerPersonIDs: ["person-owner"],
-            status: .notStarted
+            status: .notStarted,
+            inboxState: .pending
         ))
 
         let appState = AppState(
@@ -158,7 +159,7 @@ struct AppStateMeetingSelectionTests {
 
         #expect(appState.pendingConfirmationWorkItems.map(\.id) == ["legacy-unscheduled"])
         #expect(appState.calendarReadyWorkItems.isEmpty)
-        #expect(appState.workItems.first(where: { $0.id == "legacy-unscheduled" })?.status == .pendingConfirmation)
+        #expect(appState.workItems.first(where: { $0.id == "legacy-unscheduled" })?.status == .notStarted)
     }
 
     @Test("a pending task can be assigned and confirmed without opening details")
@@ -284,8 +285,8 @@ struct AppStateMeetingSelectionTests {
 
         #expect(appState.setWorkItemStatus(itemID, status: .pendingConfirmation))
         #expect(appState.workItems.first(where: { $0.id == itemID })?.status == .pendingConfirmation)
-        #expect(appState.calendarReadyWorkItems.isEmpty)
-        #expect(appState.pendingConfirmationWorkItems.map(\.id) == [itemID])
+        #expect(appState.calendarReadyWorkItems.map(\.id) == [itemID])
+        #expect(appState.pendingConfirmationWorkItems.isEmpty)
 
         var invalid = try #require(appState.workItems.first(where: { $0.id == itemID }))
         invalid.status = .completed
@@ -297,5 +298,8 @@ struct AppStateMeetingSelectionTests {
         invalid.plannedEndDate = nil
         #expect(!appState.updateWorkItem(invalid))
         #expect(appState.statusMessage.contains("截止日期"))
+        #expect(appState.returnWorkItemToInbox(itemID))
+        #expect(appState.calendarReadyWorkItems.isEmpty)
+        #expect(appState.pendingConfirmationWorkItems.map(\.id) == [itemID])
     }
 }

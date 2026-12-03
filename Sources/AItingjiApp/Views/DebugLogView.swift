@@ -27,7 +27,7 @@ struct DebugLogView: View {
             }
             .listStyle(.inset)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(AppSurface.canvas)
         .onAppear {
             appState.refreshDebugLogPage()
         }
@@ -37,7 +37,7 @@ struct DebugLogView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Label("调试日志", systemImage: "ladybug")
-                    .font(.title2.bold())
+                    .font(AppTypography.settingsTitle)
                 Text("用于核对内存任务、数据库状态、归档位、恢复标记和最近错误。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

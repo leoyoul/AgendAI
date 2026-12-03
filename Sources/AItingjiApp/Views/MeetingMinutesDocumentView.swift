@@ -198,12 +198,8 @@ private struct MinutesSection<Content: View>: View {
                 .font(.title3.weight(.semibold))
             content
         }
-        .padding(18)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(.quaternary, lineWidth: 1)
-        }
+        .padding(.vertical, 18)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 
@@ -350,6 +346,17 @@ private struct MeetingMinutesUnresolvedRow: View {
 private struct MeetingMinutesActionRow: View {
     @Environment(AppState.self) private var appState
     let item: MeetingMinutesPresentationModel.ActionItem
+    @State private var editingSnapshot: ActionEditSnapshot?
+
+    private struct ActionEditSnapshot: Identifiable {
+        let id = UUID()
+        let document: MeetingMinutesDocument
+        let action: MeetingMinutesAction
+    }
+
+    private var isArchived: Bool {
+        appState.meetings.first(where: { $0.id == item.meetingID })?.isArchived == true
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -357,7 +364,27 @@ private struct MeetingMinutesActionRow: View {
                 Text(item.action)
                     .font(.headline)
                 Spacer()
-                StatusPill(text: item.deadlineStatus, tint: item.deadlineStatus == "已明确" ? .green : .orange)
+                StatusPill(text: "截止时间\(item.deadlineStatus)", tint: item.deadlineStatus == "已明确" ? .green : .orange)
+                Button("编辑", systemImage: "pencil") {
+                    guard !isArchived,
+                          let document = appState.meetingMinutesArtifacts[item.meetingID]?.document,
+                          document.actions.indices.contains(item.actionIndex) else { return }
+                    editingSnapshot = ActionEditSnapshot(
+                        document: document,
+                        action: document.actions[item.actionIndex]
+                    )
+                }
+                .labelStyle(.iconOnly)
+                .help(isArchived ? "会议已归档，请先恢复会议后再编辑待办。" : "编辑待办")
+                .accessibilityLabel(isArchived ? "编辑待办不可用：请先恢复会议" : "编辑待办")
+                .disabled(isArchived || appState.generatingMeetingMinutesIDs.contains(item.meetingID)
+                          || appState.isMeetingPostprocessing(item.meetingID)
+                          || appState.isMeetingRecording(item.meetingID))
+            }
+            if isArchived {
+                Label("会议已归档，请先恢复会议后再编辑待办。", systemImage: "lock")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             HStack(spacing: 16) {
                 Label(item.owners.joined(separator: "、"), systemImage: "person.2")
@@ -379,6 +406,14 @@ private struct MeetingMinutesActionRow: View {
         .overlay {
             RoundedRectangle(cornerRadius: 9)
                 .stroke(.green.opacity(0.2), lineWidth: 1)
+        }
+        .sheet(item: $editingSnapshot) { snapshot in
+            MeetingMinutesActionEditor(
+                meetingID: item.meetingID,
+                actionIndex: item.actionIndex,
+                expectedDocument: snapshot.document,
+                action: snapshot.action
+            )
         }
     }
 

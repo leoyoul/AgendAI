@@ -48,6 +48,13 @@ public final class MeetingAudioWriter: @unchecked Sendable {
         try handle.close()
     }
 
+    /// 放弃当前输出并关闭文件句柄，不再尝试更新 WAV header。
+    public func abort() throws {
+        guard !isFinished else { return }
+        isFinished = true
+        try handle.close()
+    }
+
     /// 立即把 header 与已写入的 PCM 同步到磁盘，且**不关闭**句柄。
     /// 用于录音 pause：保证暂停期间硬崩溃留下的 WAV 头字段是最新的，可直接播放。
     /// pause 之后仍可继续 append。

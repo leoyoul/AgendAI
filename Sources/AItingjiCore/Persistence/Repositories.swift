@@ -499,6 +499,18 @@ public struct SegmentRepository: Sendable {
         )
     }
 
+    func deleteAudioImportSegments(meetingID: String) throws {
+        let prefix = "audio_import_\(meetingID)_"
+        try database.execute(
+            """
+            DELETE FROM transcript_segments
+            WHERE meeting_id = ?
+              AND substr(id, 1, length(?)) = ?
+            """,
+            bindings: [.text(meetingID), .text(prefix), .text(prefix)]
+        )
+    }
+
     public func list(meetingID: String) throws -> [TranscriptSegment] {
         let rows = try database.query(
             "SELECT * FROM transcript_segments WHERE meeting_id = ? ORDER BY start_ms ASC",

@@ -48,9 +48,8 @@ if [ -z "$DEVICE" ] || [ ! -d "$MOUNT_POINT" ]; then
     exit 1
 fi
 
-# Finder may be unavailable in a headless build host; the image remains valid
-# and the explicit layout is best effort in that environment.
-if command -v osascript >/dev/null 2>&1; then
+# Finder layout is opt-in so unattended builds do not open desktop windows.
+if [ "${AGEND_AI_DMG_FINDER_LAYOUT:-0}" = "1" ] && command -v osascript >/dev/null 2>&1; then
     osascript - "$VOLUME_NAME" "$(basename "$APP_PATH")" <<'APPLESCRIPT' >/dev/null 2>&1 || true
 on run argv
     set volumeName to item 1 of argv

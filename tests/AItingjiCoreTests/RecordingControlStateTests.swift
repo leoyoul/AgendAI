@@ -7,6 +7,7 @@ func recordingControlStateKeepsStopEnabledWhilePaused() {
 
     #expect(state.primaryActionTitle == "继续")
     #expect(state.canStartOrResume)
+    #expect(!state.canCancelStartup)
     #expect(!state.canPause)
     #expect(state.canStop)
     #expect(state.statusText == "已暂停")
@@ -17,6 +18,7 @@ func recordingControlStateDisablesStartWhileStarting() {
     let state = RecordingControlPresentation(state: .starting)
 
     #expect(!state.canStartOrResume)
+    #expect(state.canCancelStartup)
     #expect(!state.canPause)
     #expect(!state.canStop)
     #expect(state.statusText == "启动中")
@@ -27,6 +29,7 @@ func recordingControlStateAllowsPauseAndStopOnlyWhenRecording() {
     let state = RecordingControlPresentation(state: .recording)
 
     #expect(!state.canStartOrResume)
+    #expect(!state.canCancelStartup)
     #expect(state.canPause)
     #expect(state.canStop)
     #expect(state.statusText == "录音中")

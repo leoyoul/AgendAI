@@ -4,30 +4,38 @@ import SwiftUI
 struct ModelSettingsView: View {
     @Environment(AppState.self) private var appState
     @State private var meetingMinutesPromptDraft = ""
-    @State private var meetingAnalysisPromptDraft = ""
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
-                realtimePolicyCard
-                runtimeRelationshipCard
+                DisclosureGroup("录音与后台运行") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(appState.recordingShortcutMessage)
+                        Button("重新注册快捷键") { appState.retryRecordingShortcut?() }
+                        Text("关闭窗口后可在菜单栏查看并停止录音。退出会小纪会停止采集，先保存已有录音。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 8)
+                }
                 ForEach(activeModelSourceTypes, id: \.self) { type in
                     modelSection(type: type)
                 }
+                DisclosureGroup("数据与卸载") {
+                    AppDataManagementView().padding(.top, 8)
+                }
+
             }
+            .frame(maxWidth: 960, alignment: .leading)
             .padding(28)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .navigationTitle("模型配置")
         .onAppear {
             meetingMinutesPromptDraft = appState.meetingMinutesPrompt
-            meetingAnalysisPromptDraft = appState.meetingAnalysisPrompt
         }
         .onChange(of: appState.meetingMinutesPrompt) { _, newValue in
             meetingMinutesPromptDraft = newValue
-        }
-        .onChange(of: appState.meetingAnalysisPrompt) { _, newValue in
-            meetingAnalysisPromptDraft = newValue
         }
         .disabled(!appState.isPersistenceAvailable)
         .overlay(alignment: .top) {
@@ -44,8 +52,8 @@ struct ModelSettingsView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("模型配置")
-                .font(.largeTitle.bold())
-            Text("统一管理实时转写和 Agent 模型。")
+                .font(AppTypography.settingsTitle)
+            Text("配置转写与会议纪要使用的本地或兼容模型。")
                 .foregroundStyle(.secondary)
         }
     }
@@ -54,34 +62,13 @@ struct ModelSettingsView: View {
         [.asr, .agent]
     }
 
-    private var realtimePolicyCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("分阶段处理", systemImage: "bolt.waveform")
-                .font(.title2.bold())
-            Text("默认转写模型负责实时记录；录音结束后，Agent 模型仅依据本场资料生成结构化会议纪要。")
-                .foregroundStyle(.secondary)
-        }
-        .panelStyle()
-    }
 
-    private var runtimeRelationshipCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("模型与工具运行时", systemImage: "arrow.triangle.branch")
-                .font(.title2.bold())
-            Text("会议纪要和 AI 分析使用这里配置的 OpenAI-compatible/oMLX 模型。禅道项目、执行、人员和任务查询及交接固定由 Claude Code 调用 MCP，Claude Code 的模型、认证和 MCP 配置独立于这里的模型设置。")
-                .foregroundStyle(.secondary)
-            Text("因此，修改 Agent 模型不会改变 Claude Code 使用的模型；Claude Code 未设置独立模型时使用其默认模型。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .panelStyle()
-    }
 
     private func modelSection(type: ModelSourceType) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(type.displayName)
-                    .font(.title2.bold())
+                    .font(.headline)
                 Spacer()
                 Button("新增\(type.displayName)服务") {
                     appState.addModelSource(type: type)
@@ -96,7 +83,7 @@ struct ModelSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if type == .agent {
-                Text("供会议纪要、AI 分析会议纪要和 Agent 聊天使用；包含图片笔记时必须使用多模态模型。禅道 MCP 交接不使用此模型，而使用 Claude Code。")
+                Text("用于生成和继续整理会议纪要；理解图片笔记需要模型支持视觉。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -121,8 +108,6 @@ struct ModelSettingsView: View {
             if type == .agent {
                 Divider()
                 meetingMinutesPromptEditor
-                Divider()
-                meetingAnalysisPromptEditor
             }
         }
         .panelStyle()
@@ -174,56 +159,6 @@ struct ModelSettingsView: View {
         }
     }
 
-    private var meetingAnalysisPromptEditor: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("AI 分析提示词", systemImage: "sparkles.rectangle.stack")
-                    .font(.headline)
-                Spacer()
-                Text("\(meetingAnalysisPromptDraft.count) 字")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Text("用于 AI 分析结论与职责型待办；不会影响会议纪要。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            TextEditor(text: $meetingAnalysisPromptDraft)
-                .font(.system(.body, design: .monospaced))
-                .frame(minHeight: 320, maxHeight: 480)
-                .padding(8)
-                .background(.background)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
-                }
-
-            HStack {
-                Button {
-                    appState.updateMeetingAnalysisPrompt(meetingAnalysisPromptDraft)
-                } label: {
-                    Label("保存提示词", systemImage: "square.and.arrow.down")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                    meetingAnalysisPromptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || meetingAnalysisPromptDraft == appState.meetingAnalysisPrompt
-                )
-
-                Button {
-                    meetingAnalysisPromptDraft = PostprocessPrompt.meetingAnalysis
-                    appState.updateMeetingAnalysisPrompt(PostprocessPrompt.meetingAnalysis)
-                } label: {
-                    Label("恢复默认", systemImage: "arrow.counterclockwise")
-                }
-                .disabled(appState.meetingAnalysisPrompt == PostprocessPrompt.meetingAnalysis)
-
-                Spacer()
-            }
-        }
-    }
-
     private func unavailableTitle(for type: ModelSourceType) -> String {
         switch type {
         case .asr:
@@ -235,7 +170,7 @@ struct ModelSettingsView: View {
         case .voiceprint:
             return "未配置声纹模型"
         case .agent:
-            return "未配置 Agent 模型"
+            return "未配置纪要模型"
         }
     }
 
@@ -250,7 +185,7 @@ struct ModelSettingsView: View {
         case .voiceprint:
             return "声纹模型由会小纪内置服务管理。"
         case .agent:
-            return "请新增 OpenAI 兼容文本模型，供会议 Agent 聊天使用。"
+            return "请新增本地或 OpenAI 兼容文本模型，用于生成和继续整理会议纪要。"
         }
     }
 }

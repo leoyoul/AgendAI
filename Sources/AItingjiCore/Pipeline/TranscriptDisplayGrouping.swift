@@ -21,7 +21,7 @@ public struct TranscriptDisplayGroup: Identifiable, Equatable, Sendable {
         }
         let first = sortedSegments.first
         let last = sortedSegments.last
-        self.id = sortedSegments.map(\.id).joined(separator: "+")
+        self.id = first?.id ?? ""
         self.speakerLabel = first?.speakerLabel ?? ""
         self.autoSpeakerLabel = first?.autoSpeakerLabel ?? ""
         self.personID = first?.personID
@@ -50,20 +50,21 @@ public enum TranscriptDisplayGrouper {
             return left.startMs < right.startMs
         }
         var groups: [[TranscriptSegment]] = []
+        var textBytes = 0
 
         for segment in sortedSegments {
-            guard var lastGroup = groups.popLast(),
-                  let lastSegment = lastGroup.last else {
-                groups.append([segment])
-                continue
-            }
-
-            if speakerKey(for: lastSegment) == speakerKey(for: segment) {
-                lastGroup.append(segment)
-                groups.append(lastGroup)
+            let segmentBytes = (segment.finalText.isEmpty ? segment.rawText : segment.finalText).utf8.count
+            if let last = groups.last, let firstSegment = last.first, let lastSegment = last.last,
+               speakerKey(for: lastSegment) == speakerKey(for: segment),
+               last.count < 6,
+               segment.endMs - firstSegment.startMs <= 90_000,
+               segment.startMs - lastSegment.endMs <= 15_000,
+               textBytes + segmentBytes <= 1_800 {
+                groups[groups.count - 1].append(segment)
+                textBytes += segmentBytes
             } else {
-                groups.append(lastGroup)
                 groups.append([segment])
+                textBytes = segmentBytes
             }
         }
 

@@ -48,6 +48,8 @@ struct MeetingMinutesPresentationModel: Equatable, Sendable {
 
     struct ActionItem: Identifiable, Equatable, Sendable {
         let id: String
+        var meetingID: String
+        var actionIndex: Int
         var action: String
         var owners: [String]
         var deliverable: String
@@ -147,7 +149,9 @@ struct MeetingMinutesPresentationModel: Equatable, Sendable {
             let confirmed = Self.optionalValue(action.deadline) != nil
                 && deadline != Self.unconfirmed
             return ActionItem(
-                id: "action-\(index)-\(action.action)",
+                id: action.id ?? "action-\(index)-\(action.action)",
+                meetingID: document.meetingID,
+                actionIndex: index,
                 action: Self.value(action.action),
                 owners: action.owners.isEmpty ? [Self.unconfirmed] : action.owners.map(Self.value),
                 deliverable: Self.value(action.deliverable),

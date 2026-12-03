@@ -6,11 +6,39 @@ struct PermissionBannerView: View {
 
     var body: some View {
         let guidance = appState.permissionGuidance()
+        Group {
+            if guidance.canStartCapture {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.shield")
+                        .foregroundStyle(.green)
+                    Text(guidance.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("刷新") {
+                        appState.refreshPermissionStatus()
+                    }
+                    .buttonStyle(.borderless)
+                    .help("刷新录音权限状态")
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+            } else {
+                permissionWarning
+            }
+        }
+        .onAppear {
+            appState.refreshPermissionStatus()
+        }
+    }
+
+    private var permissionWarning: some View {
+        let guidance = appState.permissionGuidance()
         let requirement = guidance.requirement
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: guidance.canStartCapture ? "checkmark.shield" : "lock.shield")
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "lock.shield")
                 .font(.title2)
-                .foregroundStyle(guidance.canStartCapture ? .green : .orange)
+                .foregroundStyle(.orange)
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -34,8 +62,12 @@ struct PermissionBannerView: View {
 
                 Text(guidance.summary)
                     .font(.subheadline)
-                    .foregroundStyle(guidance.canStartCapture ? .secondary : .primary)
+                    .foregroundStyle(.primary)
 
+                if requirement.requiresScreenRecording, appState.permissionSnapshot.screenRecording == .unknown {
+                    Text("尚未取得屏幕录制授权；系统未提供“未决定”与“已拒绝”的独立查询结果，可请求授权或到系统设置核对。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 ForEach(guidance.actions, id: \.self) { action in
                     Text(action)
                         .font(.caption)
@@ -72,10 +104,7 @@ struct PermissionBannerView: View {
             }
         }
         .padding()
-        .background((guidance.canStartCapture ? Color.green : Color.orange).opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-        .onAppear {
-            appState.refreshPermissionStatus()
-        }
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -89,7 +118,7 @@ private struct PermissionStatusPill: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(status.tint.opacity(0.14), in: Capsule())
-            .foregroundStyle(status.tint)
+            .foregroundStyle(.primary)
     }
 }
 
@@ -103,7 +132,7 @@ private extension CapturePermissionStatus {
         case .notDetermined:
             return "未询问"
         case .unknown:
-            return "未知"
+            return "尚未确认"
         }
     }
 

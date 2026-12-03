@@ -4,26 +4,21 @@ extension WorkspaceDestination: Identifiable {
     public var id: Self { self }
 
     static let sidebarDestinations: [WorkspaceDestination] = [
-        .calendar,
-        .workItemPool
+        .calendar
     ]
 
     static let settingsDestinations: [WorkspaceDestination] = [
-        .agentSettings,
         .models,
-        .knowledgeBase,
         .vocabulary,
         .people,
-        .externalSystems,
         .archive,
         .debugLog
     ]
 
     var title: String {
         switch self {
-        case .calendar: "工作台"
+        case .calendar: "会议"
         case .workItemPool: "待办任务池"
-        case .agentSettings: "Agent 设置"
         case .models: "模型"
         case .knowledgeBase: "知识库"
         case .vocabulary: "常用词"
@@ -40,7 +35,6 @@ extension WorkspaceDestination: Identifiable {
         switch self {
         case .calendar: "calendar"
         case .workItemPool: "checklist"
-        case .agentSettings: "cpu"
         case .models: "server.rack"
         case .knowledgeBase: "books.vertical"
         case .vocabulary: "character.book.closed"

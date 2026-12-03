@@ -25,7 +25,7 @@ struct ArchiveMeetingsView: View {
                 .listStyle(.inset)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(AppSurface.canvas)
         .confirmationDialog(
             "删除所选会议？",
             isPresented: $showsDeleteConfirmation,
@@ -48,7 +48,7 @@ struct ArchiveMeetingsView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("归档")
-                    .font(.title2.bold())
+                    .font(AppTypography.settingsTitle)
                 Text("\(appState.archivedMeetings.count) 场会议")
                     .font(.caption)
                     .foregroundStyle(.secondary)

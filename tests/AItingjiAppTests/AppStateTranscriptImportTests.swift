@@ -58,7 +58,6 @@ struct AppStateTranscriptImportTests {
         #expect(appState.selectedSegments.count == 1)
         #expect(appState.exportPreview.contains("张三"))
         #expect(appState.selectedMeetingMinutesArtifact?.document.meetingID == meetingID)
-        #expect(appState.canGenerateSelectedMeetingAnalysis)
 
         let snapshot = try store.loadSnapshot()
         #expect(snapshot.meetings.contains(where: { $0.id == meetingID && $0.captureSource == .imported }))
@@ -133,7 +132,6 @@ struct AppStateTranscriptImportTests {
         #expect(appState.segmentsByMeeting[meetingID]?.first?.finalText == "张三：保留这条原始转写。")
         #expect(appState.meetingMinutesArtifacts[meetingID] == nil)
         #expect(!appState.recentlyCompletedMeetingIDs.contains(meetingID))
-        #expect(!appState.canGenerateSelectedMeetingAnalysis)
         #expect(appState.canGenerateSelectedMeetingMinutes)
         #expect(try store.loadSnapshot().appSettings[AppSettingKey.pendingPostprocessMeetingIDs] == "[]")
         #expect(appState.statusMessage.contains("标准会议纪要生成失败"))

@@ -1,5 +1,46 @@
 import Foundation
 
+public enum AudioImportStage: String, Codable, RawRepresentable, Sendable, Equatable {
+    case preparing, transcribing, speakerProcessing, generatingMinutes, completed, failed
+}
+
+public struct AudioImportPart: Codable, Equatable, Sendable {
+    public var sequence: Int
+    public var displayName: String
+    public var durationMs: Int
+    public var sourceBookmark: Data?
+
+    public init(sequence: Int, displayName: String, durationMs: Int, sourceBookmark: Data? = nil) {
+        self.sequence = sequence
+        self.displayName = displayName
+        self.durationMs = durationMs
+        self.sourceBookmark = sourceBookmark
+    }
+}
+
+public struct AudioImportJob: Codable, Equatable, Sendable {
+    public var meetingID: String
+    public var parts: [AudioImportPart]
+    public var stage: AudioImportStage
+    public var failedStage: AudioImportStage?
+    public var nextChunkIndex: Int
+    public var chunkDurationMs: Int
+    public var warningMessage: String?
+    public var errorMessage: String?
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(meetingID: String, parts: [AudioImportPart], stage: AudioImportStage = .preparing,
+                failedStage: AudioImportStage? = nil, nextChunkIndex: Int = 0, chunkDurationMs: Int = 10_000,
+                warningMessage: String? = nil, errorMessage: String? = nil,
+                createdAt: Date = Date(), updatedAt: Date = Date()) {
+        self.meetingID = meetingID; self.parts = parts; self.stage = stage
+        self.failedStage = failedStage; self.nextChunkIndex = nextChunkIndex; self.chunkDurationMs = chunkDurationMs
+        self.warningMessage = warningMessage; self.errorMessage = errorMessage
+        self.createdAt = createdAt; self.updatedAt = updatedAt
+    }
+}
+
 public struct ZentaoConfiguration: Codable, Equatable, Sendable {
     public var baseURL: String
     public var username: String

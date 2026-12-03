@@ -7,8 +7,12 @@ struct WorkItemPoolView: View {
 
     @State private var editingItem: WorkItem?
     @State private var selectedWorkItemIDs: Set<WorkItem.ID> = []
-    @State private var pendingDeletionIDs: Set<WorkItem.ID> = []
-    @State private var showsBatchDeleteConfirmation = false
+    @State private var deletionConfirmation = WorkItemDeletionConfirmation()
+    @State private var searchQuery = ""
+    @State private var selectedSource: WorkItemSource?
+    @State private var selectedOwnerID = ""
+    @State private var showsIgnoredItems = false
+    @State private var batchMessage = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -16,14 +20,14 @@ struct WorkItemPoolView: View {
 
             Divider()
 
-            if appState.pendingConfirmationWorkItems.isEmpty {
+            if visibleWorkItems.isEmpty {
                 ContentUnavailableView {
-                    Label("待办任务池为空", systemImage: "checkmark.circle")
+                    Label(showsIgnoredItems ? "没有匹配的任务" : "待办任务池为空", systemImage: "checkmark.circle")
                 } description: {
-                    Text("新生成的会议任务、未确认负责人或未确认截止日期的任务会显示在这里。")
+                    Text("新生成的会议任务和外部来源任务会显示在这里，导入后进入工作台。")
                 } actions: {
                     Button("新建任务") {
-                        _ = appState.createManualWorkItem()
+                        beginNewTask()
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -31,10 +35,13 @@ struct WorkItemPoolView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        ForEach(appState.pendingConfirmationWorkItems) { item in
+                        ForEach(visibleWorkItems) { item in
                             WorkItemPoolRow(
                                 item: item,
                                 people: appState.people,
+                                sourceSummary: appState.sourceSummary(for: item.id),
+                                externalSourceURLs: appState.externalSourceURLs(for: item.id),
+                                isIgnored: item.inboxState == .ignored,
                                 isSelected: selectedWorkItemIDs.contains(item.id),
                                 onSelectionChange: { isSelected in
                                     if isSelected {
@@ -46,16 +53,17 @@ struct WorkItemPoolView: View {
                                 onUpdate: { updated in
                                     appState.updateWorkItem(updated)
                                 },
-                                onConfirm: { itemID in
+                                onImport: { itemID in
                                     appState.confirmWorkItem(itemID)
                                 },
-                                onCancel: { itemID in
-                                    appState.setWorkItemStatus(itemID, status: .cancelled)
+                                onIgnore: { itemID in
+                                    appState.ignoreWorkItem(itemID)
+                                },
+                                onRestore: { itemID in
+                                    appState.returnWorkItemToInbox(itemID)
                                 },
                                 onDelete: { itemID in
-                                    if appState.deleteWorkItem(itemID) {
-                                        selectedWorkItemIDs.remove(itemID)
-                                    }
+                                    deletionConfirmation.request([itemID])
                                 },
                                 onOpenDetails: { editingItem = $0 },
                                 onOpenSourceMeeting: onSelectMeeting
@@ -66,12 +74,24 @@ struct WorkItemPoolView: View {
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(AppSurface.canvas)
         .sheet(item: $editingItem) { item in
+            let isNew = !appState.workItems.contains(where: { $0.id == item.id })
             WorkItemEditorView(
                 item: item,
                 people: appState.people,
-                onSave: { appState.updateWorkItem($0) ? nil : appState.statusMessage },
+                isNew: isNew,
+                onSave: { updated in
+                    if isNew {
+                        guard appState.saveNewManualWorkItem(updated) != nil else { return appState.statusMessage }
+                        searchQuery = ""
+                        selectedSource = nil
+                        selectedOwnerID = ""
+                        showsIgnoredItems = false
+                        return nil
+                    }
+                    return appState.updateWorkItem(updated) ? nil : appState.statusMessage
+                },
                 onDelete: {
                     if appState.deleteWorkItem(item.id) {
                         selectedWorkItemIDs.remove(item.id)
@@ -85,23 +105,32 @@ struct WorkItemPoolView: View {
                 onCancel: { editingItem = nil }
             )
         }
-        .onChange(of: pendingWorkItemIDs) { _, ids in
+        .onChange(of: visibleWorkItemIDs) { _, ids in
             let visibleIDs = Set(ids)
             selectedWorkItemIDs.formIntersection(visibleIDs)
-            pendingDeletionIDs.formIntersection(visibleIDs)
+            deletionConfirmation.ids.formIntersection(visibleIDs)
         }
-        .alert("删除所选任务？", isPresented: $showsBatchDeleteConfirmation) {
-            Button("删除 \(pendingDeletionIDs.count) 项", role: .destructive) {
-                let ids = Array(pendingDeletionIDs)
-                guard appState.deleteWorkItems(ids) else { return }
-                selectedWorkItemIDs.subtract(ids)
-                pendingDeletionIDs.removeAll()
+        .alert("删除任务？", isPresented: $deletionConfirmation.isPresented) {
+            Button("删除 \(deletionConfirmation.ids.count) 项", role: .destructive) {
+                _ = deletionConfirmation.confirm { ids in
+                    guard appState.deleteWorkItems(Array(ids)) else { return false }
+                    selectedWorkItemIDs.subtract(ids)
+                    return true
+                }
             }
             Button("取消", role: .cancel) {
-                pendingDeletionIDs.removeAll()
+                deletionConfirmation.cancel()
             }
         } message: {
-            Text("删除后无法恢复这些任务及其关联来源记录。")
+            Text("删除后无法恢复这些任务及其关联来源记录；刷新来源不会重新导入已删除的任务。")
+        }
+        .alert("导入结果", isPresented: Binding(
+            get: { !batchMessage.isEmpty },
+            set: { if !$0 { batchMessage = "" } }
+        )) {
+            Button("好") { batchMessage = "" }
+        } message: {
+            Text(batchMessage)
         }
     }
 
@@ -110,20 +139,20 @@ struct WorkItemPoolView: View {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("待办任务池")
-                        .font(.largeTitle.bold())
-                    Text("先确认负责人和截止日期，再进入工作台日历")
+                        .font(AppTypography.pageTitle)
+                    Text("确认来源与任务信息后，选择导入工作台或忽略")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
-                Text("待确认 \(appState.pendingConfirmationWorkItems.count) 项")
+                Text("待导入 \(appState.workItems.filter { $0.inboxState == .pending }.count) 项")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(.orange.opacity(0.12), in: Capsule())
-                    .accessibilityLabel("待确认任务 \(appState.pendingConfirmationWorkItems.count) 项")
-                if !appState.pendingConfirmationWorkItems.isEmpty {
+                    .accessibilityLabel("待导入任务 \(appState.workItems.filter { $0.inboxState == .pending }.count) 项")
+                if !visibleWorkItemIDs.isEmpty {
                     Toggle(
                         allWorkItemsSelected ? "取消全选" : "全选",
                         isOn: allWorkItemsSelectionBinding
@@ -131,14 +160,8 @@ struct WorkItemPoolView: View {
                     .toggleStyle(.checkbox)
                     .accessibilityLabel(allWorkItemsSelected ? "取消全选待确认任务" : "全选待确认任务")
                 }
-                if !selectedWorkItemIDs.isEmpty {
-                    Button("删除所选 (\(selectedWorkItemIDs.count))", role: .destructive) {
-                        requestBatchDeletion()
-                    }
-                    .buttonStyle(.bordered)
-                }
                 Button {
-                    _ = appState.createManualWorkItem()
+                    beginNewTask()
                 } label: {
                     Label("新建任务", systemImage: "plus")
                 }
@@ -146,9 +169,53 @@ struct WorkItemPoolView: View {
                 .disabled(!appState.isPersistenceAvailable)
             }
 
+            if pendingSelectedCount > 0 || !selectedWorkItemIDs.isEmpty {
+                HStack(spacing: 10) {
+                    if pendingSelectedCount > 0 {
+                        Button("导入所选 (\(pendingSelectedCount))") {
+                            let ids = Array(selectedWorkItemIDs.intersection(visiblePendingIDs))
+                            let failures = appState.importWorkItems(ids: ids)
+                            batchMessage = failures.joined(separator: "\n")
+                            selectedWorkItemIDs.subtract(visiblePendingIDs)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("忽略所选 (\(pendingSelectedCount))", role: .destructive) {
+                            let ids = selectedWorkItemIDs.intersection(visiblePendingIDs)
+                            for id in ids { _ = appState.ignoreWorkItem(id) }
+                            selectedWorkItemIDs.subtract(ids)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if !selectedWorkItemIDs.isEmpty {
+                        Button("删除所选 (\(selectedWorkItemIDs.count))", role: .destructive) {
+                            requestBatchDeletion()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+
             HStack(spacing: 14) {
-                Text("标题、负责人和截止日期可直接在列表中修改")
-                Text("确认后任务会自动进入工作台")
+                TextField("搜索任务、负责人或来源", text: $searchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 260)
+                Picker("来源", selection: $selectedSource) {
+                    Text("所有来源").tag(nil as WorkItemSource?)
+                    ForEach(WorkItemSource.allCases, id: \.self) { source in
+                        Text(source.displayName).tag(source as WorkItemSource?)
+                    }
+                }
+                .frame(maxWidth: 210)
+                Picker("负责人", selection: $selectedOwnerID) {
+                    Text("所有负责人").tag("")
+                    Text("未分配").tag("__unassigned__")
+                    ForEach(appState.people.filter(\.isActive)) { person in
+                        Text(person.displayName).tag(person.id)
+                    }
+                }
+                .frame(maxWidth: 180)
+                Toggle("显示已忽略", isOn: $showsIgnoredItems)
+                    .toggleStyle(.checkbox)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -158,13 +225,45 @@ struct WorkItemPoolView: View {
         .background(.bar.opacity(0.72))
     }
 
-    private var pendingWorkItemIDs: [WorkItem.ID] {
-        appState.pendingConfirmationWorkItems.map(\.id)
+    private func beginNewTask() {
+        editingItem = appState.makeManualWorkItemDraft()
+    }
+
+    private var visibleWorkItemIDs: [WorkItem.ID] {
+        visibleWorkItems.map(\.id)
+    }
+
+    private var visiblePendingIDs: [WorkItem.ID] {
+        visibleWorkItems.filter { $0.inboxState == .pending }.map(\.id)
+    }
+
+    private var pendingSelectedCount: Int {
+        selectedWorkItemIDs.intersection(visiblePendingIDs).count
+    }
+
+    private var visibleWorkItems: [WorkItem] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return appState.workItems
+            .filter { $0.inboxState == .pending || (showsIgnoredItems && $0.inboxState == .ignored) }
+            .filter { selectedSource == nil || $0.source == selectedSource }
+            .filter { item in
+                guard !selectedOwnerID.isEmpty else { return true }
+                if selectedOwnerID == "__unassigned__" { return item.ownerPersonIDs.isEmpty }
+                return item.ownerPersonIDs.contains(selectedOwnerID)
+            }
+            .filter { item in
+                guard !query.isEmpty else { return true }
+                let names = appState.people.filter { item.ownerPersonIDs.contains($0.id) }.map(\.displayName).joined(separator: " ")
+                return [item.title, item.detail, item.source.displayName, appState.sourceSummary(for: item.id),
+                        item.ownerNameHints.joined(separator: " "), names]
+                    .joined(separator: " ").localizedCaseInsensitiveContains(query)
+            }
+            .sorted { $0.updatedAt < $1.updatedAt }
     }
 
     private var allWorkItemsSelected: Bool {
-        !pendingWorkItemIDs.isEmpty
-            && selectedWorkItemIDs.isSuperset(of: pendingWorkItemIDs)
+        !visibleWorkItemIDs.isEmpty
+            && selectedWorkItemIDs.isSuperset(of: visibleWorkItemIDs)
     }
 
     private var allWorkItemsSelectionBinding: Binding<Bool> {
@@ -172,35 +271,39 @@ struct WorkItemPoolView: View {
             get: { allWorkItemsSelected },
             set: { shouldSelectAll in
                 if shouldSelectAll {
-                    selectedWorkItemIDs.formUnion(pendingWorkItemIDs)
+                    selectedWorkItemIDs.formUnion(visibleWorkItemIDs)
                 } else {
-                    selectedWorkItemIDs.subtract(pendingWorkItemIDs)
+                    selectedWorkItemIDs.subtract(visibleWorkItemIDs)
                 }
             }
         )
     }
 
     private func requestBatchDeletion() {
-        let visibleIDs = Set(pendingWorkItemIDs)
+        let visibleIDs = Set(visibleWorkItemIDs)
         let ids = selectedWorkItemIDs.intersection(visibleIDs)
         guard !ids.isEmpty else { return }
-        pendingDeletionIDs = ids
-        showsBatchDeleteConfirmation = true
+        deletionConfirmation.request(ids)
     }
 }
 
 private struct WorkItemPoolRow: View {
+    let item: WorkItem
     @State private var draft: WorkItem
     @State private var persistedTitle: String
     @State private var validationMessage = ""
     @FocusState private var isTitleFocused: Bool
 
     let people: [VoiceprintPerson]
+    let sourceSummary: String
+    let externalSourceURLs: [URL]
+    let isIgnored: Bool
     let isSelected: Bool
     let onSelectionChange: (Bool) -> Void
     let onUpdate: (WorkItem) -> Bool
-    let onConfirm: (WorkItem.ID) -> Bool
-    let onCancel: (WorkItem.ID) -> Bool
+    let onImport: (WorkItem.ID) -> Bool
+    let onIgnore: (WorkItem.ID) -> Bool
+    let onRestore: (WorkItem.ID) -> Bool
     let onDelete: (WorkItem.ID) -> Void
     let onOpenDetails: (WorkItem) -> Void
     let onOpenSourceMeeting: (Meeting.ID) -> Void
@@ -208,23 +311,32 @@ private struct WorkItemPoolRow: View {
     init(
         item: WorkItem,
         people: [VoiceprintPerson],
+        sourceSummary: String,
+        externalSourceURLs: [URL],
+        isIgnored: Bool,
         isSelected: Bool,
         onSelectionChange: @escaping (Bool) -> Void,
         onUpdate: @escaping (WorkItem) -> Bool,
-        onConfirm: @escaping (WorkItem.ID) -> Bool,
-        onCancel: @escaping (WorkItem.ID) -> Bool,
+        onImport: @escaping (WorkItem.ID) -> Bool,
+        onIgnore: @escaping (WorkItem.ID) -> Bool,
+        onRestore: @escaping (WorkItem.ID) -> Bool,
         onDelete: @escaping (WorkItem.ID) -> Void,
         onOpenDetails: @escaping (WorkItem) -> Void,
         onOpenSourceMeeting: @escaping (Meeting.ID) -> Void
     ) {
+        self.item = item
         _draft = State(initialValue: item)
         _persistedTitle = State(initialValue: item.title)
         self.people = people.filter(\.isActive)
+        self.sourceSummary = sourceSummary
+        self.externalSourceURLs = externalSourceURLs
+        self.isIgnored = isIgnored
         self.isSelected = isSelected
         self.onSelectionChange = onSelectionChange
         self.onUpdate = onUpdate
-        self.onConfirm = onConfirm
-        self.onCancel = onCancel
+        self.onImport = onImport
+        self.onIgnore = onIgnore
+        self.onRestore = onRestore
         self.onDelete = onDelete
         self.onOpenDetails = onOpenDetails
         self.onOpenSourceMeeting = onOpenSourceMeeting
@@ -232,112 +344,45 @@ private struct WorkItemPoolRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 14) {
-                Toggle("选择任务", isOn: selectionBinding)
-                    .labelsHidden()
-                    .toggleStyle(.checkbox)
-                    .accessibilityLabel("选择任务：\(draft.title)")
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Circle().fill(Color.orange).frame(width: 8, height: 8)
-                        TextField("任务标题", text: $draft.title)
-                            .textFieldStyle(.plain)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .focused($isTitleFocused)
-                            .onSubmit { saveTitle() }
-                            .onChange(of: isTitleFocused) { _, isFocused in
-                                if !isFocused { saveTitle() }
-                            }
-                            .accessibilityLabel("任务标题")
-                        Text(draft.source.displayName)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(.quaternary, in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 14) {
+                    selectionToggle
+                    taskSummary
+                        .frame(minWidth: 250, maxWidth: .infinity, alignment: .leading)
+                    Divider()
+                    ownerEditor
+                        .frame(width: 190, alignment: .leading)
+                    dateEditor
+                        .frame(width: 290, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 7) {
+                        actionControls
                     }
-
-                    if let meetingTitle = draft.sourceMeetingTitle {
-                        HStack(spacing: 4) {
-                            Image(systemName: "calendar")
-                            Text("来源会议：\(meetingTitle)")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-
-                    if !draft.ownerNameHints.isEmpty {
-                        Text("原始负责人：\(draft.ownerNameHints.joined(separator: "、"))")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    if let sourceDeadlineText = draft.sourceDeadlineText, !sourceDeadlineText.isEmpty {
-                        Text("原始截止日期：\(sourceDeadlineText)")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    Text(confirmationReason)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    .frame(width: 150, alignment: .trailing)
                 }
-                .frame(minWidth: 250, maxWidth: .infinity, alignment: .leading)
 
-                Divider()
-
-                ownerEditor
-                    .frame(width: 190, alignment: .leading)
-
-                dateEditor
-                    .frame(width: 290, alignment: .leading)
-
-                VStack(alignment: .trailing, spacing: 7) {
-                    Button("确认并进入日历") {
-                        guard saveDraft() else { return }
-                        if !onConfirm(draft.id) {
-                            validationMessage = "确认失败，请检查负责人和截止日期。"
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top, spacing: 14) {
+                        selectionToggle
+                        taskSummary
+                    }
+                    Divider()
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ownerEditor
+                                .frame(width: 190, alignment: .leading)
+                            dateEditor
+                                .frame(width: 290, alignment: .leading)
+                        }
+                        VStack(alignment: .leading, spacing: 12) {
+                            ownerEditor
+                            dateEditor
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canConfirm)
-
-                    Button("详情") {
-                        onOpenDetails(draft)
-                    }
-                    .buttonStyle(.link)
-
-                    HStack(spacing: 10) {
-                        Menu {
-                        if let meetingID = draft.sourceMeetingID {
-                            Button("打开来源会议") {
-                                onOpenSourceMeeting(meetingID)
-                            }
-                        }
-                        Button("取消任务", role: .destructive) {
-                            if !onCancel(draft.id) {
-                                validationMessage = "取消前请先补充有效截止日期。"
-                            }
-                        }
-                        .disabled(!canConfirm)
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.title3)
-                        }
-                        .menuStyle(.borderlessButton)
-
-                        Button(role: .destructive) {
-                            onDelete(draft.id)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.title3)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("删除任务")
-                        .accessibilityLabel("删除任务：\(draft.title)")
+                    HStack(spacing: 14) {
+                        actionControls
                     }
                 }
-                .frame(width: 150, alignment: .trailing)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             DisclosureGroup("查看详情") {
@@ -360,13 +405,135 @@ private struct WorkItemPoolRow: View {
             }
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(AppSurface.content, in: RoundedRectangle(cornerRadius: AppSurface.cornerRadius))
         .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.orange.opacity(0.42), lineWidth: 1)
+            RoundedRectangle(cornerRadius: AppSurface.cornerRadius)
+                .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("待确认任务：\(draft.title)，\(confirmationReason)")
+        .accessibilityLabel("\(isIgnored ? "已忽略任务" : "待导入任务")：\(draft.title)，\(confirmationReason)")
+        .onChange(of: item) { _, updated in
+            draft = updated
+            persistedTitle = updated.title
+        }
+    }
+
+    private var selectionToggle: some View {
+        Toggle("选择任务", isOn: selectionBinding)
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .accessibilityLabel("选择任务：\(draft.title)")
+    }
+
+    private var taskSummary: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle().fill(isIgnored ? Color.secondary : Color.orange).frame(width: 8, height: 8)
+                TextField("任务标题", text: $draft.title)
+                    .textFieldStyle(.plain)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .focused($isTitleFocused)
+                    .onSubmit { saveTitle() }
+                    .onChange(of: isTitleFocused) { _, isFocused in
+                        if !isFocused { saveTitle() }
+                    }
+                    .accessibilityLabel("任务标题")
+                Text(draft.source.displayName)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(.quaternary, in: Capsule())
+            }
+
+            if let meetingTitle = draft.sourceMeetingTitle {
+                HStack(spacing: 4) {
+                    Image(systemName: "calendar")
+                    Text("来源会议：\(meetingTitle)")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            if !draft.ownerNameHints.isEmpty {
+                Text("原始负责人：\(draft.ownerNameHints.joined(separator: "、"))")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if let sourceDeadlineText = draft.sourceDeadlineText, !sourceDeadlineText.isEmpty {
+                Text("原始截止日期：\(sourceDeadlineText)")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Text(confirmationReason)
+                .font(.caption)
+                .foregroundStyle(.orange)
+            if !sourceSummary.isEmpty {
+                Text(sourceSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !externalSourceURLs.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(Array(externalSourceURLs.enumerated()), id: \.offset) { index, url in
+                        Link("原始来源 \(index + 1)", destination: url)
+                            .font(.caption)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var actionControls: some View {
+        Button(isIgnored ? "恢复到任务池" : "导入工作台") {
+            guard saveDraft() else { return }
+            if isIgnored {
+                if !onRestore(draft.id) { validationMessage = "恢复失败。" }
+            } else if !onImport(draft.id) {
+                validationMessage = "导入失败，请检查负责人和计划日期。"
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!isIgnored && !canConfirm)
+
+        Button("详情") {
+            onOpenDetails(draft)
+        }
+        .buttonStyle(.link)
+
+        HStack(spacing: 10) {
+            Menu {
+                if let meetingID = draft.sourceMeetingID {
+                    Button("打开来源会议") {
+                        onOpenSourceMeeting(meetingID)
+                    }
+                }
+                if !isIgnored {
+                    Button("忽略任务", role: .destructive) {
+                        if !onIgnore(draft.id) {
+                            validationMessage = "忽略失败。"
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+            }
+            .menuStyle(.borderlessButton)
+
+            Button(role: .destructive) {
+                onDelete(draft.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.title3)
+            }
+            .buttonStyle(.borderless)
+            .help("删除任务")
+            .accessibilityLabel("删除任务：\(draft.title)")
+        }
     }
 
     private var ownerEditor: some View {
@@ -393,26 +560,8 @@ private struct WorkItemPoolRow: View {
 
     private var dateEditor: some View {
         HStack(spacing: 12) {
-            dateField(title: "开始", date: startDateBinding, isSet: draft.plannedStartDate != nil)
-            dateField(title: "截止", date: endDateBinding, isSet: draft.plannedEndDate != nil)
-        }
-    }
-
-    private func dateField(title: String, date: Binding<Date>, isSet: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                if !isSet {
-                    Text("未设置")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-            }
-            DatePicker(title, selection: date, displayedComponents: .date)
-                .labelsHidden()
-                .datePickerStyle(.field)
+            OptionalWorkItemDateField(title: "开始", date: startDateBinding, suggestedDate: draft.plannedEndDate)
+            OptionalWorkItemDateField(title: "截止", date: endDateBinding, suggestedDate: draft.plannedStartDate)
         }
     }
 
@@ -437,27 +586,23 @@ private struct WorkItemPoolRow: View {
         )
     }
 
-    private var startDateBinding: Binding<Date> {
+    private var startDateBinding: Binding<Date?> {
         Binding(
-            get: { draft.plannedStartDate ?? draft.plannedEndDate ?? Date() },
+            get: { draft.plannedStartDate },
             set: { value in
                 var candidate = draft
-                let startDate = WorkItemDate.normalized(value)
-                candidate.plannedStartDate = startDate
-                if candidate.plannedEndDate == nil {
-                    candidate.plannedEndDate = WorkItemDate.addingDays(startDate, 7)
-                }
+                candidate.plannedStartDate = value.map { WorkItemDate.normalized($0) }
                 save(candidate)
             }
         )
     }
 
-    private var endDateBinding: Binding<Date> {
+    private var endDateBinding: Binding<Date?> {
         Binding(
-            get: { draft.plannedEndDate ?? draft.plannedStartDate ?? Date() },
+            get: { draft.plannedEndDate },
             set: { value in
                 var candidate = draft
-                candidate.plannedEndDate = WorkItemDate.normalized(value)
+                candidate.plannedEndDate = value.map { WorkItemDate.normalized($0) }
                 save(candidate)
             }
         )

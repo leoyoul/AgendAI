@@ -244,7 +244,7 @@ struct ZentaoMCPClient: Sendable {
         meeting: Meeting,
         minutes: MeetingMinutesDocument,
         source: ModelSource,
-        runtime: PiAgentRuntimeConfiguration,
+        runtime: URL,
         mcpConfigURL: URL? = nil
     ) async throws -> ZentaoFollowUpMatchResult {
         let prompt = Self.matchPrompt(meeting: meeting, minutes: minutes)
@@ -269,7 +269,7 @@ struct ZentaoMCPClient: Sendable {
         todo: ZentaoFollowUpTodo,
         meeting: Meeting,
         source: ModelSource,
-        runtime: PiAgentRuntimeConfiguration,
+        runtime: URL,
         mcpConfigURL: URL? = nil
     ) async throws -> ZentaoFollowUpTodo {
         let input = String(data: try JSONEncoder().encode(todo), encoding: .utf8) ?? "{}"
@@ -299,7 +299,7 @@ struct ZentaoMCPClient: Sendable {
     }
 
     func probe(
-        runtime: PiAgentRuntimeConfiguration,
+        runtime: URL,
         mcpConfigURL: URL? = nil
     ) async throws -> ZentaoMCPProbeResult {
         let prompt = """
@@ -325,19 +325,19 @@ struct ZentaoMCPClient: Sendable {
 
     private func request(
         prompt: String,
-        runtime: PiAgentRuntimeConfiguration,
+        runtime: URL,
         mcpConfigURL: URL?,
         options: ClaudeCodeInvocationOptions
     ) async throws -> String {
         if let configuredResponseGenerator {
-            return try await configuredResponseGenerator(prompt, runtime.workingDirectoryURL, mcpConfigURL, options)
+            return try await configuredResponseGenerator(prompt, runtime, mcpConfigURL, options)
         }
         if let responseGenerator {
-            return try await responseGenerator(prompt, runtime.workingDirectoryURL, mcpConfigURL)
+            return try await responseGenerator(prompt, runtime, mcpConfigURL)
         }
         return try await ClaudeCodeClient().run(
             prompt: prompt,
-            workingDirectory: runtime.workingDirectoryURL,
+            workingDirectory: runtime,
             mcpConfigURL: mcpConfigURL,
             timeout: Self.defaultTimeout,
             options: options

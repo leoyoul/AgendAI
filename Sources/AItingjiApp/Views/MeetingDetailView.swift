@@ -6,16 +6,24 @@ import UniformTypeIdentifiers
 
 struct MeetingDetailView: View {
     @Environment(AppState.self) private var appState
+    @State private var playback = MeetingAudioPlaybackController()
     @State private var titleText = ""
     @State private var showsMinutesPromptSheet = false
+    @State private var opensModelSettingsAfterAudioImportDismiss = false
     @State private var additionalMinutesPrompt = ""
+    @State private var preservesManualActions = true
+    @State private var replacesManualContent = false
+    @State private var showsMinutesEditor = false
     @State private var selectedTab: MeetingDetailTab = .recording
     @State private var showingFollowUpDiagnostics = false
+    @State private var showsExportPreview = false
     @State private var showsImageImporter = false
+    @State private var showsAudioImportSheet = false
     @State private var imageImporterNoteID: MeetingNote.ID?
     @State private var editingWorkItem: WorkItem?
     let meeting: Meeting
     let onOpenMeeting: (Meeting.ID) -> Void
+    let onOpenModelSettings: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,44 +31,87 @@ struct MeetingDetailView: View {
                 header
                 if appState.isPostprocessingSelectedMeeting {
                     PostprocessingLockBanner()
-                } else if appState.isSelectedMeetingContentLocked {
+                } else if meeting.isArchived {
                     MeetingContentLockBanner(meeting: meeting)
                 }
             }
             .padding(.horizontal, 28)
-            .padding(.top, 24)
+            .padding(.top, 16)
             .padding(.bottom, 16)
 
-            Picker("会议详情", selection: $selectedTab) {
+            HStack(spacing: 4) {
                 ForEach(MeetingDetailTab.allCases) { tab in
-                    Label(tab.title, systemImage: tab.systemImage)
-                        .tag(tab)
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: tab.systemImage)
+                            Text(tab.title)
+                        }
+                        .font(.system(size: 13, weight: selectedTab == tab ? .semibold : .medium))
+                        .foregroundStyle(selectedTab == tab ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .frame(maxWidth: .infinity)
+                        .background(selectedTab == tab ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                        .contentShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .help(tab.title)
+                    .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 760)
+            .padding(5)
+            .modifier(AppGlassSurface(cornerRadius: 14))
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 28)
             .padding(.bottom, 16)
 
-            Divider()
-
             tabContentContainer
         }
+        .environment(playback)
+        .onDisappear { playback.stop() }
+        .onChange(of: appState.transcriptExportVersion) { _, _ in appState.refreshExportPreview() }
         .onAppear {
             titleText = meeting.title
             if meeting.captureSource == .imported {
-                selectedTab = .transcript
+                let hasImportStatus = appState.audioImportJobsByMeeting[meeting.id].map { $0.stage != .completed } == true
+                    || appState.audioImportErrorsByMeeting[meeting.id] != nil
+                selectedTab = hasImportStatus ? .recording : .transcript
             }
         }
         .sheet(isPresented: $showsMinutesPromptSheet) {
             MeetingMinutesPromptSheet(
                 prompt: $additionalMinutesPrompt,
+                preservesManualActions: $preservesManualActions,
+                hasManualActions: appState.selectedMeetingMinutesArtifact?.document.actionsManuallyEdited == true,
+                hasManualContent: appState.selectedMeetingMinutesArtifact?.document.manuallyEditedAt != nil,
+                replacesManualContent: $replacesManualContent,
                 onCancel: { showsMinutesPromptSheet = false },
                 onGenerate: {
                     showsMinutesPromptSheet = false
-                    appState.generateSelectedMeetingMinutes(additionalPrompt: additionalMinutesPrompt)
+                    appState.generateSelectedMeetingMinutes(additionalPrompt: additionalMinutesPrompt, preserveManualActions: preservesManualActions, replaceManualContent: replacesManualContent)
                 }
+            )
+        }
+        .sheet(isPresented: $showsMinutesEditor) {
+            if let artifact = appState.selectedMeetingMinutesArtifact {
+                MeetingMinutesEditorView(document: artifact.document, onClose: { showsMinutesEditor = false })
+            }
+        }
+        .sheet(isPresented: $showsAudioImportSheet, onDismiss: {
+            guard opensModelSettingsAfterAudioImportDismiss else { return }
+            opensModelSettingsAfterAudioImportDismiss = false
+            onOpenModelSettings()
+        }) {
+            AudioImportSheet(
+                meetingID: meeting.id,
+                onOpenModelSettings: {
+                    opensModelSettingsAfterAudioImportDismiss = true
+                    showsAudioImportSheet = false
+                },
+                onStarted: { selectedTab = .recording }
             )
         }
         .fileImporter(
@@ -97,6 +148,7 @@ struct MeetingDetailView: View {
                 }
                 .disabled(
                     titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || titleText == meeting.title
                         || appState.isSelectedMeetingContentLocked
                 )
                 .help("保存会议标题")
@@ -104,19 +156,16 @@ struct MeetingDetailView: View {
         }
     }
 
-    @ViewBuilder
     private var tabContentContainer: some View {
-        if selectedTab == .agent {
-            MeetingAgentChatView(meeting: meeting)
-                .padding(28)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else {
-            ScrollView {
-                selectedTabContent
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(28)
-            }
+        ScrollView {
+            selectedTabContent
+                .frame(maxWidth: 980, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 28)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
         }
+        .id(selectedTab)
     }
 
     @ViewBuilder
@@ -124,67 +173,89 @@ struct MeetingDetailView: View {
         switch selectedTab {
         case .recording:
             VStack(alignment: .leading, spacing: 20) {
+                if appState.audioImportJobsByMeeting[meeting.id]?.stage != .completed,
+                   appState.audioImportJobsByMeeting[meeting.id] != nil
+                    || appState.audioImportErrorsByMeeting[meeting.id] != nil {
+                    AudioImportProgressBanner(
+                        meetingID: meeting.id,
+                        job: appState.audioImportJobsByMeeting[meeting.id],
+                        mergeProgress: appState.audioImportProgressByMeeting[meeting.id],
+                        damagedJobError: appState.audioImportErrorsByMeeting[meeting.id],
+                        onReselectAudio: { showsAudioImportSheet = true }
+                    )
+                }
                 PermissionBannerView()
-                RecordingControlsView(meetingID: meeting.id)
-                MeetingAudioPlaybackView(meeting: meeting)
-                transcriptPanel
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 20) {
+                        RecordingControlsView(meetingID: meeting.id, onImportAudio: { showsAudioImportSheet = true })
+                            .frame(width: 400)
+                        MeetingAudioPlaybackView(meeting: meeting)
+                            .frame(minWidth: 360)
+                    }
+                    VStack(alignment: .leading, spacing: 20) {
+                        RecordingControlsView(meetingID: meeting.id, onImportAudio: { showsAudioImportSheet = true })
+                        MeetingAudioPlaybackView(meeting: meeting)
+                    }
+                }
+                MeetingTranscriptView()
             }
         case .transcript:
-            exportPanel
+            VStack(spacing: 20) {
+                MeetingAudioPlaybackView(meeting: meeting)
+                exportPanel
+                MeetingTranscriptView()
+            }
         case .minutes:
             meetingMinutesPanel
-        case .followUps:
-            meetingFollowUpsPanel
-        case .analysis:
-            meetingAnalysisPanel
         case .notes:
             meetingNotesPanel
-        case .agent:
-            EmptyView()
         }
     }
 
     private var header: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("会议标题", text: $titleText)
-                    .font(.largeTitle.bold())
+        HStack(alignment: .top, spacing: 24) {
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("会议标题", text: $titleText, axis: .vertical)
+                    .font(.title.weight(.semibold))
+                    .lineLimit(1...2)
                     .textFieldStyle(.plain)
                     .disabled(appState.isSelectedMeetingContentLocked)
+                    .help("编辑标题后按回车，或点击工具栏的保存按钮")
                     .onSubmit {
                         appState.updateSelectedMeetingTitle(titleText)
                     }
-                HStack(spacing: 8) {
-                    MeetingStatusBadge(status: meeting.status)
-                    Text("来源：\(meeting.captureSource.displayName)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        MeetingStatusBadge(status: meeting.status)
+                        meetingMetadata
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        MeetingStatusBadge(status: meeting.status)
+                        meetingMetadata
+                    }
                 }
-                Text("音频：\(meeting.audioFilePath == nil ? "未保存" : "已保存")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    Text(appState.isSelectedMeetingContentLocked ? "当前会议暂不可编辑。" : "标题会自动同步到左侧列表和导出预览。")
+                if appState.isSelectedMeetingContentLocked {
+                    Text("当前会议暂不可编辑。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 6) {
-                if appState.shouldShowSelectedMeetingRecordingTimer {
-                    recordingTimer
-                        .padding(.bottom, 6)
-                }
-                Text("本地优先")
-                    .font(.caption.bold())
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.green.opacity(0.14), in: Capsule())
-                Text(meeting.id)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if appState.shouldShowSelectedMeetingRecordingTimer {
+                recordingTimer
             }
         }
+    }
+
+    private var meetingMetadata: some View {
+        HStack(spacing: 12) {
+            Text(meeting.captureSource.displayName)
+            Label(meeting.audioFilePath == nil ? "音频未保存" : "音频已保存", systemImage: "waveform")
+            Text((meeting.startedAt ?? meeting.createdAt).formatted(.dateTime.month().day().hour().minute()))
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
 
     private var recordingTimer: some View {
@@ -221,43 +292,26 @@ struct MeetingDetailView: View {
         .accessibilityLabel("\(label)，\(elapsedTime)")
     }
 
-    private var transcriptPanel: some View {
-        let displayGroups = TranscriptDisplayGrouper.group(appState.selectedSegments)
-
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("实时记录", systemImage: "text.bubble")
-                    .font(.title2.bold())
-            }
-
-            if appState.selectedSegments.isEmpty {
-                ContentUnavailableView("还没有转写片段", systemImage: "text.quote")
-                    .frame(maxWidth: .infinity, minHeight: 180)
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(displayGroups) { group in
-                        TranscriptDisplayGroupRow(group: group)
-                    }
-                }
-            }
-        }
-        .panelStyle()
-    }
-
     private var exportPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("转写记录导出", systemImage: "doc.plaintext")
-                    .font(.title2.bold())
+                    .font(.headline)
                 Spacer()
                 Button {
                     appState.chooseTranscriptFileForImport(onImported: onOpenMeeting)
                 } label: {
                     Label("导入转写记录", systemImage: "doc.badge.plus")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .disabled(!appState.isPersistenceAvailable)
                 .help("支持可直接读取的文本文件；文件排版不会改变标准会议纪要格式。")
+                Picker("文字版本", selection: Binding(get: { appState.transcriptExportVersion }, set: { appState.transcriptExportVersion = $0 })) {
+                    ForEach(TranscriptExportVersion.allCases, id: \.self) { version in
+                        Text(version.displayName).tag(version)
+                    }
+                }
+                .frame(width: 170)
                 Button("刷新预览") {
                     appState.refreshExportPreview()
                 }
@@ -271,15 +325,17 @@ struct MeetingDetailView: View {
                 .disabled(appState.isPostprocessingSelectedMeeting)
             }
 
-            ScrollView {
-                Text(appState.exportPreview.isEmpty ? "暂无可导出的内容。" : appState.exportPreview)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+            DisclosureGroup("Markdown 预览", isExpanded: $showsExportPreview) {
+                ScrollView {
+                    Text(appState.exportPreview.isEmpty ? "暂无可导出的内容。" : appState.exportPreview)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .frame(height: 260)
+                .background(.background, in: RoundedRectangle(cornerRadius: 10))
             }
-            .frame(minHeight: 220)
-            .background(.background, in: RoundedRectangle(cornerRadius: 10))
         }
         .panelStyle()
     }
@@ -288,7 +344,7 @@ struct MeetingDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("会议纪要", systemImage: "doc.text")
-                    .font(.title2.bold())
+                    .font(.headline)
                 Spacer()
                 if appState.isGeneratingSelectedMeetingMinutes {
                     ProgressView()
@@ -302,17 +358,19 @@ struct MeetingDetailView: View {
                             appState.generateSelectedMeetingMinutes()
                         } else {
                             additionalMinutesPrompt = ""
+                            preservesManualActions = true
+                            replacesManualContent = false
                             showsMinutesPromptSheet = true
                         }
                     } label: {
                         Label(
                             appState.selectedMeetingMinutesArtifact == nil
                                 ? (appState.selectedMeetingMinutesGenerationError == nil ? "生成会议纪要" : "重新生成")
-                                : "重新生成",
+                                : "继续整理",
                             systemImage: "sparkles"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
+                    .appPrimaryAction()
                     .disabled(!appState.canGenerateSelectedMeetingMinutes)
                 }
             }
@@ -337,6 +395,10 @@ struct MeetingDetailView: View {
                 }
 
                 HStack(spacing: 10) {
+                    Button { showsMinutesEditor = true } label: {
+                        Label("编辑正文", systemImage: "pencil")
+                    }
+                    .disabled(appState.isSelectedMeetingContentLocked || appState.isMeetingRecording(meeting.id))
                     Button {
                         appState.previewSelectedMeetingMinutesHTML()
                     } label: {
@@ -385,299 +447,6 @@ struct MeetingDetailView: View {
                 .frame(maxWidth: .infinity, minHeight: 180)
             }
 
-            meetingWorkItemsPanel
-        }
-        .panelStyle()
-    }
-
-    private var meetingWorkItemsPanel: some View {
-        let trackedItems = appState.workItems.filter { $0.sourceMeetingID == meeting.id }
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("工作台跟踪")
-                    .font(.headline)
-                Spacer()
-                Text("可在工作台继续编辑")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if trackedItems.isEmpty {
-                Text("当前会议还没有同步到工作台的任务。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(trackedItems) { item in
-                        MeetingWorkItemRow(
-                            item: item,
-                            people: appState.people,
-                            onEdit: { editingWorkItem = item },
-                            onStatusChange: { status in
-                                _ = appState.setWorkItemStatus(item.id, status: status)
-                            }
-                        )
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .background(Color.purple.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private var meetingFollowUpsPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label("会后待办", systemImage: "checklist")
-                    .font(.title2.bold())
-                Spacer()
-                if appState.isMatchingSelectedMeetingFollowUps {
-                    ProgressView().controlSize(.small)
-                    Text("匹配中").font(.caption).foregroundStyle(.secondary)
-                }
-                if let source = appState.followUpConfigurationSourcesByMeeting[meeting.id] {
-                    Text("配置：\(source.displayName)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Button {
-                    appState.regenerateSelectedMeetingFollowUps()
-                } label: {
-                    Label("重新生成", systemImage: "arrow.clockwise")
-                }
-                .disabled(
-                    appState.selectedMeetingMinutesArtifact == nil
-                        || appState.isMatchingSelectedMeetingFollowUps
-                        || (
-                            !appState.selectedMeetingFollowUps.isEmpty
-                                && appState.followUpErrorsByMeeting[meeting.id] == nil
-                                && !appState.selectedMeetingFollowUps.contains(where: { $0.status == .failed })
-                        )
-                )
-                Button {
-                    appState.handoffAllSelectedMeetingFollowUps()
-                } label: {
-                    Label("一键全部交接到禅道", systemImage: "arrow.up.right.square")
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(appState.selectedMeetingFollowUps.isEmpty || appState.isMatchingSelectedMeetingFollowUps)
-            }
-
-            if let error = appState.followUpErrorsByMeeting[meeting.id] {
-                HStack(alignment: .top, spacing: 10) {
-                    Label("匹配失败：\(error)", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    Button("查看详情") { showingFollowUpDiagnostics = true }
-                        .buttonStyle(.bordered)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            if appState.selectedMeetingFollowUps.isEmpty {
-                ContentUnavailableView(
-                    "暂无会后待办",
-                    systemImage: "checklist",
-                    description: Text(appState.selectedMeetingMinutesArtifact == nil ? "请先生成会议纪要。" : "点击“重新生成”从会议纪要和禅道执行数据匹配待办。")
-                )
-                .frame(maxWidth: .infinity, minHeight: 180)
-            } else {
-                let followUps = appState.selectedMeetingFollowUps
-                ScrollView(.horizontal) {
-                    Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                        GridRow {
-                            followUpHeader("任务名称", width: 220)
-                            followUpHeader("所属项目", width: 160)
-                            followUpHeader("任务负责人", width: 130)
-                            followUpHeader("计划开始", width: 130)
-                            followUpHeader("计划结束", width: 130)
-                            followUpHeader("状态", width: 120)
-                            followUpHeader("操作", width: 160)
-                        }
-                        ForEach(followUps) { todo in
-                            GridRow {
-                                followUpCell(todo.title, width: 220)
-                                followUpCell(todo.projectName, width: 160)
-                                followUpCell(todo.ownerName, width: 130)
-                                followUpCell(todo.plannedStart, width: 130)
-                                followUpCell(todo.plannedEnd, width: 130)
-                                Text(todo.status.displayName)
-                                    .foregroundStyle(todo.status == .failed ? .orange : .secondary)
-                                    .frame(width: 120, alignment: .topLeading)
-                                    .padding(10)
-                                Button {
-                                    appState.handoffFollowUp(todo)
-                                } label: {
-                                    Label(todo.status == .handedOff ? "已交接" : "交接到禅道", systemImage: todo.status == .handedOff ? "checkmark.circle" : "arrow.up.right.square")
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(todo.status != .matched)
-                                .padding(8)
-                            }
-                        }
-                    }
-                    .overlay { Rectangle().stroke(Color.secondary.opacity(0.25), lineWidth: 1) }
-                }
-            }
-        }
-        .panelStyle()
-        .sheet(isPresented: $showingFollowUpDiagnostics) {
-            VStack(alignment: .leading, spacing: 16) {
-                Label("会后待办诊断详情", systemImage: "stethoscope")
-                    .font(.title2.bold())
-                if let diagnostic = appState.followUpDiagnosticsByMeeting[meeting.id] {
-                    LabeledContent("原因", value: diagnostic.summary)
-                    LabeledContent("执行阶段", value: diagnostic.phase)
-                    LabeledContent("CLI 路径", value: diagnostic.executablePath ?? "未解析")
-                    LabeledContent("退出码", value: diagnostic.exitCode.map(String.init) ?? "无")
-                    LabeledContent("MCP", value: diagnostic.mcpName ?? "zentao")
-                    LabeledContent("配置来源", value: diagnostic.configurationSource?.displayName ?? "未知")
-                    if !diagnostic.deniedTools.isEmpty {
-                        LabeledContent("未授权工具", value: diagnostic.deniedTools.joined(separator: ", "))
-                    }
-                    if let responsePath = diagnostic.responsePath {
-                        LabeledContent("响应路径", value: responsePath)
-                    }
-                    if let expectedType = diagnostic.expectedType,
-                       let actualType = diagnostic.actualType {
-                        LabeledContent("类型", value: "期望 " + expectedType + "，实际 " + actualType)
-                    }
-                    if diagnostic.structuredOutputRetryPerformed {
-                        LabeledContent("结构化重试", value: "已执行 1 次")
-                    }
-                    if !diagnostic.normalizationWarnings.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("归一化警告")
-                                .font(.headline)
-                            Text(diagnostic.normalizationWarnings.joined(separator: "\n"))
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
-                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                    if let timeoutKind = diagnostic.timeoutKind {
-                        LabeledContent("超时类型", value: timeoutKind.displayName)
-                    }
-                    LabeledContent("超时", value: "\(diagnostic.timeoutSeconds) 秒")
-                    if !diagnostic.stderr.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("stderr")
-                                .font(.headline)
-                            Text(diagnostic.stderr)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
-                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                } else {
-                    Text(appState.followUpErrorsByMeeting[meeting.id] ?? "暂无诊断信息")
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Text("诊断信息不会包含 Token 或 Authorization Header。网络恢复后可点击“重新生成”重试。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack { Spacer(); Button("关闭") { showingFollowUpDiagnostics = false } }
-            }
-            .padding(24)
-            .frame(minWidth: 520, minHeight: 220)
-        }
-    }
-
-    private func followUpHeader(_ value: String, width: CGFloat) -> some View {
-        Text(value).font(.caption.bold()).frame(width: width, alignment: .leading).padding(10).background(Color.secondary.opacity(0.1))
-    }
-
-    private func followUpCell(_ value: String, width: CGFloat) -> some View {
-        Text(value).frame(width: width, alignment: .topLeading).padding(10).gridCellAnchor(.topLeading)
-    }
-
-    private var meetingAnalysisPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label("AI 分析会议纪要", systemImage: "sparkles.rectangle.stack")
-                    .font(.title2.bold())
-                Spacer()
-                if appState.isGeneratingSelectedMeetingAnalysis {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("分析中")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        appState.stopSelectedMeetingAnalysis()
-                    } label: {
-                        Image(systemName: "stop.fill")
-                    }
-                    .help("停止 AI 分析")
-                } else {
-                    Button {
-                        appState.generateSelectedMeetingAnalysis()
-                    } label: {
-                        Label(
-                            appState.selectedMeetingAnalysisArtifact == nil ? "开始 AI 分析" : "重新分析",
-                            systemImage: "sparkles"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!appState.canGenerateSelectedMeetingAnalysis)
-                }
-            }
-
-            if let artifact = appState.selectedMeetingAnalysisArtifact {
-                HStack(spacing: 10) {
-                    Button {
-                        appState.previewSelectedMeetingAnalysisHTML()
-                    } label: {
-                        Label("预览 HTML", systemImage: "eye")
-                    }
-                    Button {
-                        appState.exportSelectedMeetingAnalysis(.markdown)
-                    } label: {
-                        Label("导出 MD", systemImage: "square.and.arrow.down")
-                    }
-                    Button {
-                        appState.exportSelectedMeetingAnalysis(.html)
-                    } label: {
-                        Label("导出 HTML", systemImage: "square.and.arrow.down")
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("任务分工派发")
-                        .font(.headline)
-                    MeetingAnalysisTodoTable(meetingID: meeting.id, todos: artifact.document.todos)
-                }
-
-                meetingWorkItemsPanel
-
-                Divider()
-
-                Text(artifact.markdown)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-                    .background(.background, in: RoundedRectangle(cornerRadius: 8))
-            } else if appState.isGeneratingSelectedMeetingAnalysis {
-                ContentUnavailableView(
-                    "正在生成 AI 分析会议纪要",
-                    systemImage: "sparkles.rectangle.stack"
-                )
-                .frame(maxWidth: .infinity, minHeight: 180)
-            } else {
-                ContentUnavailableView(
-                    "尚未生成 AI 分析会议纪要",
-                    systemImage: "sparkles.rectangle.stack",
-                    description: Text(emptyAnalysisDescription)
-                )
-                .frame(maxWidth: .infinity, minHeight: 180)
-            }
         }
         .panelStyle()
     }
@@ -686,14 +455,14 @@ struct MeetingDetailView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("会议笔记", systemImage: "note.text")
-                    .font(.title2.bold())
+                    .font(.headline)
                 Spacer()
                 Button {
                     _ = appState.addMeetingNote()
                 } label: {
                     Label("新建笔记", systemImage: "square.and.pencil")
                 }
-                .buttonStyle(.borderedProminent)
+                .appPrimaryAction()
                 .disabled(appState.isSelectedMeetingContentLocked)
             }
 
@@ -812,20 +581,11 @@ struct MeetingDetailView: View {
             return "会议产生转写内容后即可生成。"
         }
         if !appState.hasEnabledMeetingMinutesModel {
-            return "请先在模型配置中新增并启用 Agent 模型。"
+            return "请先在模型配置中新增并启用纪要模型。"
         }
         return "生成后可直接预览并导出 MD 或 HTML。"
     }
 
-    private var emptyAnalysisDescription: String {
-        if appState.selectedMeetingMinutesArtifact == nil {
-            return "请先生成会议纪要。"
-        }
-        if !appState.hasEnabledMeetingMinutesModel {
-            return "请先在模型配置中新增并启用 Agent 模型。"
-        }
-        return "可主动发起分析。"
-    }
 }
 
 private enum MeetingDetailTab: String, CaseIterable, Identifiable {
@@ -833,9 +593,6 @@ private enum MeetingDetailTab: String, CaseIterable, Identifiable {
     case transcript
     case notes
     case minutes
-    case followUps
-    case analysis
-    case agent
 
     var id: Self { self }
 
@@ -845,9 +602,6 @@ private enum MeetingDetailTab: String, CaseIterable, Identifiable {
         case .transcript: "转写记录"
         case .notes: "笔记"
         case .minutes: "会议纪要"
-        case .followUps: "会后待办"
-        case .analysis: "AI 分析"
-        case .agent: "Agent"
         }
     }
 
@@ -857,154 +611,43 @@ private enum MeetingDetailTab: String, CaseIterable, Identifiable {
         case .transcript: "doc.plaintext"
         case .notes: "note.text"
         case .minutes: "doc.text"
-        case .followUps: "checklist"
-        case .analysis: "sparkles.rectangle.stack"
-        case .agent: "terminal"
         }
-    }
-}
-
-private struct MeetingWorkItemRow: View {
-    let item: WorkItem
-    let people: [VoiceprintPerson]
-    let onEdit: () -> Void
-    let onStatusChange: (WorkItemStatus) -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(item.status == .completed ? .green : .purple)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title)
-                    .font(.subheadline.weight(.medium))
-                Text(details)
-                    .font(.caption)
-                    .foregroundStyle(item.isOverdue() ? .red : .secondary)
-                    .lineLimit(2)
-            }
-            Spacer()
-            Menu(item.status.displayName) {
-                ForEach(WorkItemStatus.allCases, id: \.self) { status in
-                    Button(status.displayName) { onStatusChange(status) }
-                }
-            }
-            .menuStyle(.borderlessButton)
-            Button("打开工作台任务", action: onEdit)
-                .buttonStyle(.bordered)
-        }
-        .padding(10)
-        .background(Color.purple.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var details: String {
-        let ownerText: String
-        if let ownerID = item.ownerPersonIDs.first,
-           let owner = people.first(where: { $0.id == ownerID }) {
-            ownerText = owner.displayName
-        } else if !item.ownerNameHints.isEmpty {
-            ownerText = "待匹配：" + item.ownerNameHints.joined(separator: "、")
-        } else {
-            ownerText = "负责人待确认"
-        }
-        let dateText: String
-        if let start = item.plannedStartDate, let end = item.plannedEndDate {
-            dateText = "\(start.formatted(.dateTime.year().month().day())) - \(end.formatted(.dateTime.year().month().day()))"
-        } else if let start = item.plannedStartDate ?? item.plannedEndDate {
-            dateText = start.formatted(.dateTime.year().month().day())
-        } else {
-            dateText = "日期待补充"
-        }
-        let tags = item.tags.isEmpty ? "无标签" : "标签：" + item.tags.joined(separator: "、")
-        return [ownerText, dateText, item.priority.displayName + "优先级", tags, item.status.displayName]
-            .joined(separator: " · ")
-            + (item.isOverdue() ? " · 已逾期" : "")
-    }
-}
-
-private struct MeetingAnalysisTodoTable: View {
-    let meetingID: Meeting.ID
-    let todos: [MeetingAnalysisTodo]
-
-    var body: some View {
-        ScrollView(.horizontal) {
-            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    header("事项", width: 160)
-                    header("负责人", width: 110)
-                    header("具体任务", width: 260)
-                    header("交付物", width: 180)
-                    header("截止时间", width: 130)
-                    header("操作", width: 150)
-                }
-                if todos.isEmpty {
-                    GridRow {
-                        cell("暂无可确认待办", width: 160)
-                        cell("待确认", width: 110)
-                        cell("待确认", width: 260)
-                        cell("待确认", width: 180)
-                        cell("待确认", width: 130)
-                        cell("", width: 150)
-                    }
-                } else {
-                    ForEach(todos) { todo in
-                        GridRow {
-                            cell(todo.item, width: 160)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(todo.owner)
-                                    .fontWeight(.medium)
-                                Text(todo.assignmentBasis)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(width: 110, alignment: .topLeading)
-                            .padding(10)
-                            .gridCellAnchor(.topLeading)
-                            cell(todo.task, width: 260)
-                            cell(todo.deliverable, width: 180)
-                            cell(todo.deadline, width: 130)
-                            Text("请在“会后待办”中交接")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 150, alignment: .leading)
-                                .padding(8)
-                        }
-                    }
-                }
-            }
-            .overlay {
-                Rectangle().stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-            }
-        }
-    }
-
-    private func header(_ value: String, width: CGFloat) -> some View {
-        Text(value)
-            .font(.caption.bold())
-            .frame(width: width, alignment: .leading)
-            .padding(10)
-            .background(Color.secondary.opacity(0.1))
-    }
-
-    private func cell(_ value: String, width: CGFloat) -> some View {
-        Text(value)
-            .frame(width: width, alignment: .topLeading)
-            .padding(10)
-            .gridCellAnchor(.topLeading)
     }
 }
 
 private struct MeetingMinutesPromptSheet: View {
     @Binding var prompt: String
+    @Binding var preservesManualActions: Bool
+    let hasManualActions: Bool
+    let hasManualContent: Bool
+    @Binding var replacesManualContent: Bool
     let onCancel: () -> Void
     let onGenerate: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("重新生成会议纪要")
-                .font(.title2.bold())
+            Text("继续整理会议纪要")
+                .font(.headline)
             Text("可补充本次生成的整理要求，不填写则使用内置提示词。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+
+            if hasManualContent {
+                Toggle("本次整理可替换我编辑过的正文", isOn: $replacesManualContent)
+                Text("当前人工修改会保留，勾选后才会生成新的正文。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if hasManualActions {
+                Picker("人工修改的待办", selection: $preservesManualActions) {
+                    Text("保留待办并重新生成").tag(true)
+                    Text("重置待办并重新生成").tag(false)
+                }
+                Text(preservesManualActions
+                     ? "保留全部现有待办，只更新纪要其他部分。"
+                     : "本次生成将替换全部现有待办，包括人工修改。")
+                    .font(.caption)
+                    .foregroundStyle(preservesManualActions ? Color.secondary : Color.orange)
+            }
 
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $prompt)
@@ -1031,7 +674,8 @@ private struct MeetingMinutesPromptSheet: View {
                 Button("取消", action: onCancel)
                     .keyboardShortcut(.cancelAction)
                 Button("开始生成", action: onGenerate)
-                    .buttonStyle(.borderedProminent)
+                    .disabled(hasManualContent && !replacesManualContent)
+                    .appPrimaryAction()
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -1269,122 +913,6 @@ private struct PostprocessingLockBanner: View {
     }
 }
 
-private struct TranscriptDisplayGroupRow: View {
-    @State private var isExpanded = false
-    let group: TranscriptDisplayGroup
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(timeRange)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 92, alignment: .leading)
-
-                if let speakerName {
-                    Text(speakerName)
-                        .font(.headline)
-                }
-
-                Spacer()
-
-                if group.segments.count > 1 {
-                    Button(isExpanded ? "收起" : "展开 \(group.segments.count) 句") {
-                        isExpanded.toggle()
-                    }
-                    .font(.caption)
-                    .buttonStyle(.borderless)
-                }
-            }
-
-            Text(group.text.isEmpty ? "（空白片段）" : group.text)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if isExpanded {
-                VStack(spacing: 8) {
-                    ForEach(group.segments) { segment in
-                        TranscriptSegmentRow(segment: segment)
-                    }
-                }
-                .padding(.top, 4)
-            }
-        }
-        .padding()
-        .background(.background, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private var timeRange: String {
-        "\(formatTime(group.startMs))-\(formatTime(group.endMs))"
-    }
-
-    private var speakerName: String? {
-        let value = group.personName ?? group.speakerLabel
-        return value == "未分配发言人" ? nil : value
-    }
-
-    private func formatTime(_ milliseconds: Int) -> String {
-        let seconds = max(milliseconds, 0) / 1000
-        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-private struct TranscriptSegmentRow: View {
-    @Environment(AppState.self) private var appState
-    let segment: TranscriptSegment
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(timeRange)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 92, alignment: .leading)
-                if let speakerName {
-                    Text(speakerName)
-                        .font(.headline)
-                }
-                Spacer()
-            }
-
-            TextField(
-                "最终文本",
-                text: Binding(
-                    get: {
-                        segment.finalText.isEmpty ? segment.rawText : segment.finalText
-                    },
-                    set: { newValue in
-                        appState.updateSegmentText(segmentID: segment.id, text: newValue)
-                    }
-                ),
-                axis: .vertical
-            )
-            .textFieldStyle(.roundedBorder)
-            .disabled(appState.isSelectedMeetingContentLocked)
-
-            Text(appState.isSelectedMeetingContentLocked ? "当前会议暂不可编辑" : "逐句编辑")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-        }
-        .padding(10)
-        .background(.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var timeRange: String {
-        "\(formatTime(segment.startMs))-\(formatTime(segment.endMs))"
-    }
-
-    private var speakerName: String? {
-        let value = segment.personName ?? segment.speakerLabel
-        return value == "未分配发言人" ? nil : value
-    }
-
-    private func formatTime(_ milliseconds: Int) -> String {
-        let seconds = max(milliseconds, 0) / 1000
-        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
 private struct MeetingContentLockBanner: View {
     let meeting: Meeting
 
@@ -1404,8 +932,9 @@ private struct MeetingContentLockBanner: View {
 extension View {
     func panelStyle() -> some View {
         self
-            .padding()
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppSurface.content, in: RoundedRectangle(cornerRadius: AppSurface.cornerRadius))
     }
 }
 

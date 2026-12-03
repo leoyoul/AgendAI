@@ -42,6 +42,9 @@ public enum WorkItemSource: String, Codable, CaseIterable, Sendable {
     case meetingMinutes = "meeting_minutes"
     case meetingAnalysis = "meeting_analysis"
     case meetingAgent = "meeting_agent"
+    case dingtalkTodo = "dingtalk_todo"
+    case dingtalkApproval = "dingtalk_approval"
+    case dingtalkYida = "dingtalk_yida"
     case manual
 
     public var displayName: String {
@@ -49,9 +52,18 @@ public enum WorkItemSource: String, Codable, CaseIterable, Sendable {
         case .meetingMinutes: "会议纪要行动项"
         case .meetingAnalysis: "AI 分析任务"
         case .meetingAgent: "Agent 结构化待办"
+        case .dingtalkTodo: "钉钉待办"
+        case .dingtalkApproval: "钉钉审批"
+        case .dingtalkYida: "钉钉宜搭"
         case .manual: "手动创建"
         }
     }
+}
+
+public enum WorkItemInboxState: String, Codable, CaseIterable, Sendable {
+    case pending
+    case imported
+    case ignored
 }
 
 /// 工作台的纵轴组织方式。该设置只影响展示，不改变工作项数据。
@@ -89,6 +101,15 @@ public struct WorkItem: Codable, Identifiable, Equatable, Sendable {
     public var source: WorkItemSource
     public var createdAt: Date
     public var updatedAt: Date
+    public var inboxState: WorkItemInboxState
+    public var importedAt: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, detail, deliverable, acceptanceCriteria, ownerPersonIDs, ownerNameHints
+        case sourceDeadlineText, plannedStartDate, plannedEndDate, status, priority, tags
+        case completionNote, completedAt, sourceMeetingID, sourceMeetingTitle, source
+        case createdAt, updatedAt, inboxState, importedAt
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -110,7 +131,9 @@ public struct WorkItem: Codable, Identifiable, Equatable, Sendable {
         sourceMeetingTitle: String? = nil,
         source: WorkItemSource = .manual,
         createdAt: Date = Date(),
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil,
+        inboxState: WorkItemInboxState? = nil,
+        importedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -132,6 +155,40 @@ public struct WorkItem: Codable, Identifiable, Equatable, Sendable {
         self.source = source
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+        self.inboxState = inboxState ?? (status == .pendingConfirmation ? .pending : .imported)
+        self.importedAt = importedAt ?? (self.inboxState == .imported ? createdAt : nil)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let status = try values.decodeIfPresent(WorkItemStatus.self, forKey: .status) ?? .notStarted
+        let createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        let inboxState = try values.decodeIfPresent(WorkItemInboxState.self, forKey: .inboxState)
+            ?? (status == .pendingConfirmation ? .pending : .imported)
+        self.init(
+            id: try values.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString,
+            title: try values.decodeIfPresent(String.self, forKey: .title) ?? "",
+            detail: try values.decodeIfPresent(String.self, forKey: .detail) ?? "",
+            deliverable: try values.decodeIfPresent(String.self, forKey: .deliverable) ?? "",
+            acceptanceCriteria: try values.decodeIfPresent(String.self, forKey: .acceptanceCriteria) ?? "",
+            ownerPersonIDs: try values.decodeIfPresent([VoiceprintPerson.ID].self, forKey: .ownerPersonIDs) ?? [],
+            ownerNameHints: try values.decodeIfPresent([String].self, forKey: .ownerNameHints) ?? [],
+            sourceDeadlineText: try values.decodeIfPresent(String.self, forKey: .sourceDeadlineText),
+            plannedStartDate: try values.decodeIfPresent(Date.self, forKey: .plannedStartDate),
+            plannedEndDate: try values.decodeIfPresent(Date.self, forKey: .plannedEndDate),
+            status: status,
+            priority: try values.decodeIfPresent(WorkItemPriority.self, forKey: .priority) ?? .normal,
+            tags: try values.decodeIfPresent([String].self, forKey: .tags) ?? [],
+            completionNote: try values.decodeIfPresent(String.self, forKey: .completionNote) ?? "",
+            completedAt: try values.decodeIfPresent(Date.self, forKey: .completedAt),
+            sourceMeetingID: try values.decodeIfPresent(Meeting.ID.self, forKey: .sourceMeetingID),
+            sourceMeetingTitle: try values.decodeIfPresent(String.self, forKey: .sourceMeetingTitle),
+            source: try values.decodeIfPresent(WorkItemSource.self, forKey: .source) ?? .manual,
+            createdAt: createdAt,
+            updatedAt: try values.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt,
+            inboxState: inboxState,
+            importedAt: try values.decodeIfPresent(Date.self, forKey: .importedAt)
+        )
     }
 
     public var isScheduled: Bool {
@@ -141,7 +198,7 @@ public struct WorkItem: Codable, Identifiable, Equatable, Sendable {
     /// A work item can enter the calendar only after its confirmation fields are complete.
     /// The application layer additionally validates that the owner is an active person.
     public var isCalendarReady: Bool {
-        guard status != .pendingConfirmation,
+        guard inboxState == .imported,
               ownerPersonIDs.count == 1,
               let end = plannedEndDate else { return false }
         let start = plannedStartDate ?? end
@@ -149,7 +206,7 @@ public struct WorkItem: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var needsConfirmation: Bool {
-        !isCalendarReady || status == .pendingConfirmation
+        inboxState == .pending || (inboxState == .imported && !isCalendarReady)
     }
 
     public func isOverdue(on date: Date = Date(), calendar: Calendar = .current) -> Bool {
@@ -174,6 +231,7 @@ public struct WorkItemOrigin: Codable, Identifiable, Equatable, Sendable {
     public var rawDeadline: String?
     public var evidence: [MeetingTodoEvidence]
     public var createdAt: Date
+    public var external: WorkItemExternalOrigin?
 
     public init(
         id: String = UUID().uuidString,
@@ -188,7 +246,8 @@ public struct WorkItemOrigin: Codable, Identifiable, Equatable, Sendable {
         rawOwnerNames: [String] = [],
         rawDeadline: String? = nil,
         evidence: [MeetingTodoEvidence] = [],
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        external: WorkItemExternalOrigin? = nil
     ) {
         self.id = id
         self.workItemID = workItemID
@@ -203,6 +262,35 @@ public struct WorkItemOrigin: Codable, Identifiable, Equatable, Sendable {
         self.rawDeadline = rawDeadline
         self.evidence = evidence
         self.createdAt = createdAt
+        self.external = external
+    }
+}
+
+public struct WorkItemExternalOrigin: Codable, Equatable, Sendable {
+    public var profile: String
+    public var resourceType: String
+    public var resourceID: String
+    public var url: String?
+    public var sourceStatus: String
+    public var syncedAt: Date
+    public var businessIdentity: String?
+
+    public init(
+        profile: String,
+        resourceType: String,
+        resourceID: String,
+        url: String? = nil,
+        sourceStatus: String,
+        syncedAt: Date = Date(),
+        businessIdentity: String? = nil
+    ) {
+        self.profile = profile
+        self.resourceType = resourceType
+        self.resourceID = resourceID
+        self.url = url
+        self.sourceStatus = sourceStatus
+        self.syncedAt = syncedAt
+        self.businessIdentity = businessIdentity
     }
 }
 

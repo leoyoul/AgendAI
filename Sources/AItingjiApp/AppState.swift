@@ -17,6 +17,12 @@ private enum AppStatePersistenceError: LocalizedError {
     var errorDescription: String? { "本地数据库不可用" }
 }
 
+private struct AudioImportPipelineFailure: LocalizedError {
+    var stage: AudioImportStage
+    var message: String
+    var errorDescription: String? { message }
+}
+
 private struct StandardMinutesGenerationFailure: LocalizedError, Sendable {
     let attempts: Int
     let reason: String
@@ -55,16 +61,25 @@ final class AppState {
     @ObservationIgnored private var handoffChangeObserver: HandoffChangeObserver?
     private let modelTester = ModelSourceTester(loader: URLSessionDataLoader())
     private let meetingMinutesGenerator: MeetingMinutesGenerator
-    private let meetingAnalysisGenerator: MeetingAnalysisGenerator
     private let zentaoMCPClient: ZentaoMCPClient
     private let zentaoMCPConfigurationResolver: ClaudeCodeMCPConfigurationResolver
     private let debugLogStore: AppDebugLogStore
     private let permissionService = PermissionService()
+    @ObservationIgnored private let recordingDependencies: RecordingDependencies
+    private(set) var audioImportJobsByMeeting: [Meeting.ID: AudioImportJob] = [:]
+    private(set) var audioImportProgressByMeeting: [Meeting.ID: AudioImportMergeProgress] = [:]
+    private(set) var audioImportErrorsByMeeting: [Meeting.ID: String] = [:]
+    @ObservationIgnored private var audioImportTasks: [Meeting.ID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var audioImportRunIDs: [Meeting.ID: UUID] = [:]
+    @ObservationIgnored private var audioImportWorkerTasks: [Meeting.ID: Task<AudioImportMergeResult, Error>] = [:]
     private var activeCapture: AudioCaptureSession?
     private(set) var activeRecordingMeetingID: Meeting.ID?
     private var liveChunkAccumulator = AudioChunkAccumulator(targetDurationMs: 10_000)
     private var liveRecordingOffsetMs = 0
-    @ObservationIgnored private let captureCallbackBuffer = CaptureCallbackBuffer()
+    @ObservationIgnored private var captureCallbackBuffer = CaptureCallbackBuffer()
+    @ObservationIgnored private var recordingStartupTask: Task<Void, Never>?
+    private var activeCaptureID: UUID?
+    private var isResumingCapture = false
     @ObservationIgnored private var pendingTranscriptionQueue: PendingTranscriptionQueue?
     private var pendingTranscriptionWorkers: [Meeting.ID: Task<Void, Never>] = [:]
     private var pendingTranscriptionWriteCounts: [Meeting.ID: Int] = [:]
@@ -72,6 +87,7 @@ final class AppState {
     private var isStoppingCapture = false
     private var isCaptureTransitionInFlight = false
     private var postprocessingTasks: [Meeting.ID: Task<Void, Never>] = [:]
+    private var recordingFinalizationTasks: [Meeting.ID: Task<Void, Never>] = [:]
     @ObservationIgnored private var meetingMinutesGenerationTasks: [Meeting.ID: Task<Void, Never>] = [:]
     private var pendingPostprocessRecoveryMeetingIDs: Set<Meeting.ID> = []
     private(set) var postprocessingMeetingIDs: Set<Meeting.ID> = []
@@ -114,27 +130,24 @@ final class AppState {
     var diarizationSpeakerPreset: DiarizationSpeakerPreset
     var postprocessPrompt: String
     var meetingMinutesPrompt: String
-    var meetingAnalysisPrompt: String
     var knowledgeBaseConfiguration: DifyKnowledgeBaseConfiguration
     var currentUserPersonID: VoiceprintPerson.ID?
-    var meetingAgentWorkspacePath: String
     var zentaoConfiguration = ZentaoConfiguration()
-    var meetingAgentMessagesByMeeting: [Meeting.ID: [MeetingAgentChatMessage]]
-    var workItems: [WorkItem]
+    var dingTalk = DingTalkIntegration()
+    var workItems: [WorkItem] {
+        didSet { refreshWorkItemOrigins() }
+    }
+    private(set) var workItemSyncErrorsByMeeting: [Meeting.ID: String] = [:]
+    private(set) var workItemOriginsByID: [WorkItem.ID: [WorkItemOrigin]] = [:]
     var workItemFilter = WorkItemFilter()
     var workbenchLaneMode: WorkbenchLaneMode = .people
-    private(set) var meetingAgentContextUsageByMeeting: [Meeting.ID: MeetingAgentContextUsage] = [:]
-    private(set) var meetingAgentSessionStatsByMeeting: [Meeting.ID: PiAgentSessionStats] = [:]
-    private(set) var meetingAgentRespondingIDs: Set<Meeting.ID> = []
-    private(set) var meetingAgentContextNotices: [Meeting.ID: String] = [:]
-    @ObservationIgnored private var meetingAgentResponseTasks: [Meeting.ID: Task<Void, Never>] = [:]
     var permissionSnapshot = CapturePermissionSnapshot()
     var exportPreview = ""
+    var transcriptExportVersion: TranscriptExportVersion = .corrected
     private(set) var meetingMinutesArtifacts: [Meeting.ID: MeetingMinutesArtifact] = [:]
     private(set) var generatingMeetingMinutesIDs: Set<Meeting.ID> = []
     private(set) var debugLogEntries: [AppDebugLogEntry] = []
     private var debugPersistedMeetingsByID: [Meeting.ID: Meeting] = [:]
-    private(set) var meetingAnalysisArtifacts: [Meeting.ID: MeetingAnalysisArtifact] = [:]
     private(set) var followUpsByMeeting: [Meeting.ID: [ZentaoFollowUpTodo]] = [:]
     private(set) var followUpMatchingMeetingIDs: Set<Meeting.ID> = []
     private(set) var followUpErrorsByMeeting: [Meeting.ID: String] = [:]
@@ -143,15 +156,80 @@ final class AppState {
     private(set) var zentaoMCPTestRunning = false
     private(set) var zentaoMCPTestMessage = ""
     private(set) var zentaoMCPTestDiagnostic: ClaudeCodeDiagnostic?
-    private(set) var generatingMeetingAnalysisIDs: Set<Meeting.ID> = []
-    @ObservationIgnored private var meetingAnalysisTasks: [Meeting.ID: Task<Void, Never>] = [:]
     var statusMessage = "正在加载本地数据。"
     var libraryStatusMessage = ""
     var recordingStartupState: RecordingStartupState = .idle
     var recordingStartupError: String?
     var canSwitchFailedStartToMicrophone = false
-    var inputLevel: Double = 0.18
+    var inputLevel: Double = 0
     private(set) var recordingElapsedMs = 0
+
+    var hasActiveMeetingWork: Bool {
+        hasActiveRecording || isCaptureTransitioning || hasActiveAudioImport
+            || !postprocessingMeetingIDs.isEmpty || !generatingMeetingMinutesIDs.isEmpty
+            || recordingRetranscriptionTask != nil
+    }
+
+    func uninstallApplication(includingData: Bool) throws {
+        guard !hasActiveMeetingWork else {
+            throw AppDataRemovalError.message("请先完成录音、导入和会议整理，再卸载。")
+        }
+        let application = Bundle.main.bundleURL
+        guard application.pathExtension == "app" else {
+            throw AppDataRemovalError.message("当前运行的不是应用包，请在访达中卸载。")
+        }
+        let data = ApplicationDataDirectory.rootURL
+        var trashedApplication: NSURL?
+        try FileManager.default.trashItem(at: application, resultingItemURL: &trashedApplication)
+        if includingData {
+            store?.close()
+            do {
+                if FileManager.default.fileExists(atPath: data.path) {
+                    try FileManager.default.trashItem(at: data, resultingItemURL: nil)
+                }
+            } catch {
+                var failures = ["会议资料未移除：\(error.localizedDescription)。"]
+                if let trashedApplication {
+                    do { try FileManager.default.moveItem(at: trashedApplication as URL, to: application) }
+                    catch { failures.append("应用恢复失败：\(error.localizedDescription)，应用仍在废纸篓。") }
+                }
+                do { store = try AppPersistenceStore() }
+                catch {
+                    store = nil
+                    failures.append("资料连接恢复失败：\(error.localizedDescription)，请重新打开应用。")
+                }
+                throw AppDataRemovalError.message(failures.joined(separator: "\n"))
+            }
+        }
+        NSApplication.shared.terminate(nil)
+    }
+
+    var recordingShortcutMessage = "正在注册录音快捷键…"
+    @ObservationIgnored var retryRecordingShortcut: (() -> Void)?
+    var requestedMeetingID: Meeting.ID?
+    var activeRecordingID: Meeting.ID? { activeRecordingMeetingID }
+    var activeRecordingTitle: String? {
+        activeRecordingMeetingID.flatMap { id in meetings.first(where: { $0.id == id })?.title }
+    }
+
+    func toggleGlobalRecording() {
+        guard !isCaptureTransitioning else { return }
+        if hasActiveRecording {
+            stopRecordingPreview()
+            return
+        }
+        if selectedMeeting?.status != .draft || selectedMeeting?.isArchived == true {
+            guard createMeeting() != nil else { return }
+        }
+        requestedMeetingID = selectedMeetingID
+        startRecordingPreview()
+    }
+
+    func stopRecordingForApplicationExit() async {
+        while isCaptureTransitioning { try? await Task.sleep(for: .milliseconds(30)) }
+        if hasActiveRecording { stopRecordingPreview() }
+        while isCaptureTransitioning || hasActiveRecording { try? await Task.sleep(for: .milliseconds(30)) }
+    }
 
     var shouldShowSelectedMeetingRecordingTimer: Bool {
         activeRecordingMeetingID == selectedMeetingID
@@ -180,10 +258,19 @@ final class AppState {
             || generatingMeetingMinutesIDs.contains(meetingID)
     }
 
+    func isMeetingAudioImporting(_ meetingID: Meeting.ID) -> Bool {
+        isAudioImportActive(meetingID)
+    }
+
+    var hasActiveAudioImport: Bool {
+        !audioImportTasks.isEmpty
+            || audioImportJobsByMeeting.values.contains { $0.stage != .failed && $0.stage != .completed }
+    }
+
     func isMeetingProtectedFromMutation(_ meetingID: Meeting.ID) -> Bool {
         activeRecordingMeetingID == meetingID
             || isMeetingMinutesActive(meetingID)
-            || generatingMeetingAnalysisIDs.contains(meetingID)
+            || isAudioImportActive(meetingID)
     }
 
     func isMeetingContentLocked(_ meetingID: Meeting.ID) -> Bool {
@@ -192,6 +279,317 @@ final class AppState {
         }
         return meeting.isArchived
             || isMeetingMinutesActive(meetingID)
+            || isAudioImportActive(meetingID)
+    }
+
+    private func isAudioImportActive(_ meetingID: Meeting.ID) -> Bool {
+        audioImportTasks[meetingID] != nil
+            || audioImportJobsByMeeting[meetingID].map { $0.stage != .failed && $0.stage != .completed } == true
+    }
+
+    func canImportAudio(meetingID: Meeting.ID) -> Bool {
+        audioImportAvailabilityMessage(meetingID: meetingID) == nil
+    }
+
+    func audioImportAvailabilityMessage(meetingID: Meeting.ID) -> String? {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return "找不到当前会议。" }
+        let retryingPreparation = audioImportJobsByMeeting[meetingID].map { $0.stage == .failed && $0.failedStage == .preparing } == true
+        guard (meeting.status == .draft || (retryingPreparation && meeting.status == .failed)), !meeting.isArchived else { return "音频导入只能用于尚未开始且未归档的会议。" }
+        guard meeting.audioFilePath == nil, segmentsByMeeting[meetingID, default: []].isEmpty else { return "当前会议已有音频或转写内容。" }
+        guard !hasActiveRecordingWork else { return "请先停止当前录音，再导入音频。" }
+        guard !hasActiveAudioImport else { return "另一场会议正在导入音频。" }
+        guard store?.availability == .available else { return "本地数据库不可用，暂时不能导入。" }
+        guard let asr = defaultModelSource(type: .asr), modelSourceCanBeCalled(asr) else { return "请先配置可用的 ASR 模型。" }
+        guard let agent = defaultModelSource(type: .agent), modelSourceCanBeCalled(agent) else { return "请先配置可用的纪要模型。" }
+        return nil
+    }
+
+    @discardableResult
+    func startAudioImport(meetingID: Meeting.ID, orderedURLs: [URL], meetingStartDate: Date? = nil) -> Bool {
+        guard canImportAudio(meetingID: meetingID), !orderedURLs.isEmpty else {
+            statusMessage = "当前会议或模型配置不满足音频导入条件。"
+            return false
+        }
+        do {
+            let now = recordingDependencies.audioImportClock()
+            let parts = try orderedURLs.enumerated().map { index, url in
+                let bookmark = try recordingDependencies.makeAudioBookmark?(url)
+                    ?? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+                return AudioImportPart(sequence: index, displayName: url.lastPathComponent, durationMs: 0, sourceBookmark: bookmark)
+            }
+            guard let store, let index = meetings.firstIndex(where: { $0.id == meetingID }) else { return false }
+            let original = meetings[index]
+            var processing = original; processing.status = .processing
+            if let meetingStartDate { processing.startedAt = meetingStartDate }
+            let job = AudioImportJob(meetingID: meetingID, parts: parts, stage: .preparing, createdAt: now, updatedAt: now)
+            try store.withTransaction {
+                try store.upsertMeeting(processing)
+                try store.saveAudioImportJob(job)
+            }
+            meetings[index] = processing
+            audioImportJobsByMeeting[meetingID] = job
+            launchAudioImport(meetingID: meetingID)
+            return true
+        } catch {
+            statusMessage = "音频导入未能启动：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func retryAudioImport(meetingID: Meeting.ID, orderedURLs: [URL]? = nil, meetingStartDate: Date? = nil) -> Bool {
+        guard var job = audioImportJobsByMeeting[meetingID], job.stage == .failed,
+              let store, store.availability == .available,
+              let meeting = meetings.first(where: { $0.id == meetingID }), !meeting.isArchived,
+              !hasActiveRecordingWork, audioImportTasks[meetingID] == nil,
+              !audioImportJobsByMeeting.contains(where: { $0.key != meetingID && $0.value.stage != .failed && $0.value.stage != .completed }),
+              defaultModelSource(type: .asr).map(modelSourceCanBeCalled) == true,
+              defaultModelSource(type: .agent).map(modelSourceCanBeCalled) == true else { return false }
+        do {
+            if let orderedURLs {
+                job.parts = try orderedURLs.enumerated().map { index, url in
+                    let bookmark = try recordingDependencies.makeAudioBookmark?(url)
+                        ?? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+                    return AudioImportPart(sequence: index, displayName: url.lastPathComponent, durationMs: 0, sourceBookmark: bookmark)
+                }
+            }
+            job.stage = job.failedStage.flatMap { $0 == .failed ? nil : $0 } ?? .preparing
+            job.failedStage = nil; job.errorMessage = nil
+            let shouldRestartTranscription = job.stage == .transcribing
+            if shouldRestartTranscription { job.nextChunkIndex = 0; job.warningMessage = nil }
+            job.updatedAt = recordingDependencies.audioImportClock()
+            var processingMeeting = meeting; processingMeeting.status = .processing
+            if let meetingStartDate { processingMeeting.startedAt = meetingStartDate }
+            try store.withTransaction {
+                if shouldRestartTranscription { try store.deleteAudioImportSegments(meetingID: meetingID) }
+                try store.upsertMeeting(processingMeeting)
+                try store.saveAudioImportJob(job)
+            }
+            if let index = meetings.firstIndex(where: { $0.id == meetingID }) { meetings[index] = processingMeeting }
+            if shouldRestartTranscription {
+                let prefix = "audio_import_\(meetingID)_"
+                segmentsByMeeting[meetingID, default: []].removeAll { $0.id.hasPrefix(prefix) }
+            }
+            audioImportJobsByMeeting[meetingID] = job
+            launchAudioImport(meetingID: meetingID)
+            return true
+        } catch { statusMessage = "无法重试音频导入：\(error.localizedDescription)"; return false }
+    }
+
+    func cancelAudioImport(meetingID: Meeting.ID) {
+        guard audioImportTasks[meetingID] != nil else { return }
+        audioImportTasks[meetingID]?.cancel()
+        if var job = audioImportJobsByMeeting[meetingID] {
+            job.failedStage = job.stage; job.stage = .failed; job.errorMessage = "用户已取消导入"; job.updatedAt = recordingDependencies.audioImportClock()
+            persistAudioImport(job, meetingStatus: .failed)
+        }
+    }
+
+    func waitForAudioImport(meetingID: Meeting.ID) async {
+        if audioImportTasks[meetingID] == nil,
+           audioImportJobsByMeeting[meetingID].map({ $0.stage != .failed && $0.stage != .completed }) == true {
+            for _ in 0..<100 where audioImportTasks[meetingID] == nil {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        await audioImportTasks[meetingID]?.value
+    }
+
+    private func modelSourceCanBeCalled(_ source: ModelSource) -> Bool {
+        source.enabled && !source.baseURL.isEmpty && (source.baseURL.hasPrefix("mock://") || !source.baseURL.contains("example.com"))
+    }
+
+    private func launchAudioImport(meetingID: Meeting.ID) {
+        guard audioImportTasks[meetingID] == nil else { return }
+        let runID = UUID(); audioImportRunIDs[meetingID] = runID
+        audioImportTasks[meetingID] = Task { [weak self] in
+            guard let self else { return }
+            await self.runAudioImport(meetingID: meetingID, runID: runID)
+            if self.audioImportRunIDs[meetingID] == runID { self.audioImportTasks[meetingID] = nil }
+        }
+    }
+
+    private func resumeAudioImportsIfNeeded() async {
+        for job in audioImportJobsByMeeting.values where job.stage != .completed && job.stage != .failed {
+            guard let meeting = meetings.first(where: { $0.id == job.meetingID }), !meeting.isArchived else { continue }
+            launchAudioImport(meetingID: job.meetingID)
+        }
+    }
+
+    private func runAudioImport(meetingID: Meeting.ID, runID: UUID) async {
+        guard let store else { return }
+        do {
+            guard var job = audioImportJobsByMeeting[meetingID], let meetingIndex = meetings.firstIndex(where: { $0.id == meetingID }) else { return }
+            if job.stage == .preparing {
+                let (urls, refreshedParts) = try resolveAudioParts(job.parts)
+                if refreshedParts != job.parts {
+                    job.parts = refreshedParts; job.updatedAt = recordingDependencies.audioImportClock()
+                    try store.saveAudioImportJob(job); audioImportJobsByMeeting[meetingID] = job
+                }
+                let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
+                defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
+                let destination = meetingAudioDirectoryURL(meetingID: meetingID).appendingPathComponent("imported.wav")
+                let merger = recordingDependencies.audioImportMerger
+                let progressHandler: @Sendable (AudioImportMergeProgress) -> Void = { [weak self] value in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.audioImportRunIDs[meetingID] == runID else { return }
+                        guard self.audioImportJobsByMeeting[meetingID]?.stage != .failed else { return }
+                        self.audioImportProgressByMeeting[meetingID] = value
+                    }
+                }
+                let worker = Task.detached(priority: .userInitiated) {
+                    try merger.merge(urls, to: destination, progress: progressHandler)
+                }
+                audioImportWorkerTasks[meetingID] = worker
+                let result = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+                audioImportWorkerTasks[meetingID] = nil
+                try Task.checkCancellation()
+                var updatedMeeting = meetings[meetingIndex]; updatedMeeting.audioFilePath = result.canonicalURL.path
+                updatedMeeting.captureSource = .imported; updatedMeeting.startedAt = updatedMeeting.startedAt ?? recordingDependencies.audioImportClock()
+                updatedMeeting.endedAt = updatedMeeting.startedAt?.addingTimeInterval(Double(result.totalDurationMs) / 1_000)
+                job.parts = zip(job.parts, result.clipDurationsMs).map { part, duration in
+                    AudioImportPart(sequence: part.sequence, displayName: part.displayName, durationMs: duration)
+                }
+                job.stage = .transcribing; job.updatedAt = recordingDependencies.audioImportClock()
+                try store.withTransaction { try store.upsertMeeting(updatedMeeting); try store.saveAudioImportJob(job) }
+                meetings[meetingIndex] = updatedMeeting; audioImportJobsByMeeting[meetingID] = job
+            }
+            if job.stage == .transcribing { try await transcribeImportedAudio(meetingID: meetingID, job: &job, runID: runID) }
+            guard isCurrentAudioImport(meetingID, runID), !meetings.first(where: { $0.id == meetingID })!.isArchived else { throw CancellationError() }
+            if job.stage == .speakerProcessing {
+                var speakerFailed = false
+                if let process = recordingDependencies.processAudioImportSpeakers {
+                    do {
+                        let succeeded = try await process(meetingID)
+                        if !succeeded {
+                            speakerFailed = true
+                            job.warningMessage = [job.warningMessage, "说话人处理未完成，已跳过"].compactMap{$0}.joined(separator: "；")
+                        }
+                    }
+                    catch is CancellationError { throw CancellationError() }
+                    catch {
+                        speakerFailed = true
+                        job.warningMessage = [job.warningMessage, "说话人处理失败：\(error.localizedDescription)"].compactMap{$0}.joined(separator: "；")
+                    }
+                } else {
+                    if defaultModelSource(type: .voiceprint) == nil {
+                        speakerFailed = true
+                        job.warningMessage = [job.warningMessage, "未配置声纹模型，已跳过说话人处理"].compactMap{$0}.joined(separator: "；")
+                    } else {
+                        await runFinalSpeakerProcessing(meetingID: meetingID)
+                        if meetings.first(where: { $0.id == meetingID })?.diarizationStatus == .failed {
+                            speakerFailed = true
+                            job.warningMessage = [job.warningMessage, "说话人处理失败，已继续生成纪要"].compactMap{$0}.joined(separator: "；")
+                        }
+                    }
+                }
+                guard !Task.isCancelled, !meetings.first(where: { $0.id == meetingID })!.isArchived else { throw CancellationError() }
+                var meeting = meetings[meetingIndex]; if speakerFailed { meeting.diarizationStatus = .failed }
+                job.stage = .generatingMinutes; job.updatedAt = recordingDependencies.audioImportClock()
+                try commitAudioStage(meeting: meeting, job: job)
+            }
+            if job.stage == .generatingMinutes {
+                let existingArtifact = meetingMinutesArtifacts[meetingID]
+                let hasValidMinutes = existingArtifact.map { $0.document.meetingID == meetingID && !$0.markdown.isEmpty } ?? false
+                let succeeded: Bool
+                if hasValidMinutes { succeeded = true }
+                else { succeeded = await runPostprocess(meetingID: meetingID) }
+                try Task.checkCancellation()
+                guard isCurrentAudioImport(meetingID, runID) else { return }
+                if succeeded {
+                    job.stage = .completed; job.failedStage = nil; job.updatedAt = recordingDependencies.audioImportClock()
+                    try commitAudioStage(meeting: meetings[meetingIndex], job: job)
+                } else { throw AudioImportPipelineFailure(stage: .generatingMinutes, message: "会议纪要生成失败") }
+            }
+        } catch is CancellationError {
+            // 用户取消时 cancelAudioImport 已经持久化 failed；重启恢复不会再次启动。
+            audioImportWorkerTasks[meetingID] = nil
+        } catch {
+            audioImportWorkerTasks[meetingID] = nil
+            guard isCurrentAudioImport(meetingID, runID) else { return }
+            if var job = audioImportJobsByMeeting[meetingID] {
+                job.failedStage = job.stage; job.stage = .failed; job.errorMessage = error.localizedDescription; job.updatedAt = recordingDependencies.audioImportClock()
+                persistAudioImport(job, meetingStatus: .failed)
+            }
+        }
+    }
+
+    private func transcribeImportedAudio(meetingID: Meeting.ID, job: inout AudioImportJob, runID: UUID) async throws {
+        guard let path = meetings.first(where: { $0.id == meetingID })?.audioFilePath,
+              let source = defaultModelSource(type: .asr), modelSourceCanBeCalled(source) else { throw AudioImportPipelineFailure(stage: .transcribing, message: "ASR 模型不可用") }
+        let url = URL(fileURLWithPath: path), duration = try WAVAudioSegmentReader.durationMs(from: url)
+        let chunksCount = (duration + job.chunkDurationMs - 1) / job.chunkDurationMs
+        while job.nextChunkIndex < chunksCount {
+            try Task.checkCancellation()
+            guard isCurrentAudioImport(meetingID, runID) else { throw CancellationError() }
+            let index = job.nextChunkIndex, start = index * job.chunkDurationMs, end = min(duration, start + job.chunkDurationMs)
+            let chunk = try WAVAudioSegmentReader.readChunkStreaming(from: url, startMs: start, endMs: end, sequence: index + 1)
+            var candidate: TranscriptSegment?
+            do {
+                if SpeechQualityGate.analyze(chunk).shouldTranscribe {
+                    let asr = try await transcribeRecordingChunk(chunk, using: source)
+                    try Task.checkCancellation()
+                    let text = asr.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { candidate = TranscriptSegment(id: "audio_import_\(meetingID)_\(index)", meetingID: meetingID, startMs: asr.startMs, endMs: asr.endMs, speakerLabel: "未知发言人 1", rawText: text, processedText: text, finalText: text) }
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch { job.warningMessage = [job.warningMessage, "第 \(index + 1) 段转写失败：\(error.localizedDescription)"].compactMap{$0}.joined(separator: "；") }
+            job.nextChunkIndex += 1; job.updatedAt = recordingDependencies.audioImportClock()
+            guard let store else { throw AppStatePersistenceError.unavailable }
+            try store.withTransaction {
+                if let candidate { try store.upsertSegment(candidate) }
+                try store.saveAudioImportJob(job)
+            }
+            if let candidate { segmentsByMeeting[meetingID, default: []].append(candidate) }
+            audioImportJobsByMeeting[meetingID] = job
+        }
+        guard !segmentsByMeeting[meetingID, default: []].filter({ !$0.finalText.isEmpty }).isEmpty else {
+            throw AudioImportPipelineFailure(stage: .transcribing, message: "没有有效转写内容")
+        }
+        job.stage = .speakerProcessing; job.updatedAt = recordingDependencies.audioImportClock()
+        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
+        try commitAudioStage(meeting: meeting, job: job)
+    }
+
+    private func commitAudioStage(meeting: Meeting, job: AudioImportJob) throws {
+        guard let store, let index = meetings.firstIndex(where: { $0.id == meeting.id }) else { throw AppStatePersistenceError.unavailable }
+        try store.withTransaction { try store.upsertMeeting(meeting); try store.saveAudioImportJob(job) }
+        meetings[index] = meeting; audioImportJobsByMeeting[meeting.id] = job
+    }
+
+    private func persistAudioImport(_ job: AudioImportJob, meetingStatus: MeetingStatus) {
+        guard let store, let index = meetings.firstIndex(where: { $0.id == job.meetingID }) else { return }
+        var meeting = meetings[index]; meeting.status = meetingStatus
+        do { try store.withTransaction { try store.upsertMeeting(meeting); try store.saveAudioImportJob(job) }; meetings[index] = meeting; audioImportJobsByMeeting[job.meetingID] = job }
+        catch { statusMessage = "导入检查点保存失败：\(error.localizedDescription)" }
+    }
+
+    private func isCurrentAudioImport(_ meetingID: Meeting.ID, _ runID: UUID) -> Bool { audioImportRunIDs[meetingID] == runID }
+
+    private func resolveAudioParts(_ parts: [AudioImportPart]) throws -> ([URL], [AudioImportPart]) {
+        var refreshed = parts.sorted { $0.sequence < $1.sequence }
+        let urls = try refreshed.indices.map { index -> URL in
+            let part = refreshed[index]
+            guard let bookmark = part.sourceBookmark else { throw AudioImportPipelineFailure(stage: .preparing, message: "缺少音频源书签：\(part.displayName)") }
+            let url: URL
+            let stale: Bool
+            if let resolver = recordingDependencies.resolveAudioBookmark {
+                (url, stale) = try resolver(bookmark)
+            } else {
+                var isStale = false
+                url = try URL(resolvingBookmarkData: bookmark, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &isStale)
+                stale = isStale
+            }
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw AudioImportPipelineFailure(stage: .preparing, message: "音频源不存在：\(part.displayName)")
+            }
+            if stale {
+                let freshBookmark = try recordingDependencies.makeAudioBookmark?(url)
+                    ?? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+                refreshed[index].sourceBookmark = freshBookmark
+            }
+            return url
+        }
+        return (urls, refreshed)
     }
 
     var isSelectedMeetingContentLocked: Bool {
@@ -222,7 +620,6 @@ final class AppState {
         selectedMeetingID = meetingID
         refreshExportPreview()
         refreshSelectedMeetingMinutes()
-        refreshSelectedMeetingAnalysis()
         return true
     }
 
@@ -289,17 +686,13 @@ final class AppState {
                     automaticMinutesActive: postprocessingMeetingIDs.contains(meeting.id),
                     manualMinutesActive: generatingMeetingMinutesIDs.contains(meeting.id),
                     recoveryPending: pendingPostprocessRecoveryMeetingIDs.contains(meeting.id),
-                    analysisActive: generatingMeetingAnalysisIDs.contains(meeting.id),
+                    analysisActive: false,
                     hasMinutesArtifact: meetingMinutesArtifacts[meeting.id] != nil,
                     minutesGenerationError: meeting.minutesGenerationError
                 )
             }
     }
 
-    var selectedMeetingAnalysisArtifact: MeetingAnalysisArtifact? {
-        guard let selectedMeetingID else { return nil }
-        return meetingAnalysisArtifacts[selectedMeetingID]
-    }
 
     var filteredWorkItems: [WorkItem] {
         let query = workItemFilter.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -354,7 +747,7 @@ final class AppState {
 
     /// 待办任务池只处理尚未完成确认的任务；已确认任务回到工作台日历跟踪。
     var pendingConfirmationWorkItems: [WorkItem] {
-        let items = workItems.filter { $0.status == .pendingConfirmation }
+        let items = workItems.filter { $0.inboxState == .pending }
         return items.sorted { lhs, rhs in
             let lhsHasSource = lhs.sourceMeetingID != nil
             let rhsHasSource = rhs.sourceMeetingID != nil
@@ -462,23 +855,39 @@ final class AppState {
         }
     }
 
+    func makeManualWorkItemDraft(title: String = "新任务") -> WorkItem {
+        let ownerIDs = currentUserPersonID.flatMap { id in people.contains(where: { $0.id == id && $0.isActive }) ? id : nil }.map { [$0] } ?? []
+        let now = Date()
+        return WorkItem(title: title, ownerPersonIDs: ownerIDs, status: .pendingConfirmation, source: .manual, createdAt: now, updatedAt: now)
+    }
+
     @discardableResult
-    func createManualWorkItem(title: String = "新任务") -> WorkItem.ID? {
+    func saveNewManualWorkItem(_ draft: WorkItem) -> WorkItem.ID? {
         guard ensurePersistenceAvailable(action: "新建任务") else { return nil }
-        guard let currentUserPersonID,
-              people.contains(where: { $0.id == currentUserPersonID && $0.isActive }) else {
-            statusMessage = "请先在人员设置中选择当前用户，手动任务必须有唯一负责人。"
+        let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { statusMessage = "任务标题不能为空。"; return nil }
+        guard draft.source == .manual,
+              draft.inboxState == .pending,
+              draft.status == .pendingConfirmation,
+              draft.importedAt == nil else {
+            statusMessage = "新建任务必须保持手动待确认状态并留在任务池。"
             return nil
         }
-        let now = Date()
-        let item = WorkItem(
-            title: title,
-            ownerPersonIDs: [currentUserPersonID],
-            status: .pendingConfirmation,
-            source: .manual,
-            createdAt: now,
-            updatedAt: now
-        )
+        var item = draft
+        item.title = title
+        item.ownerPersonIDs = Self.unique(item.ownerPersonIDs)
+        guard item.ownerPersonIDs.allSatisfy({ id in people.contains(where: { $0.id == id && $0.isActive }) }) else {
+            statusMessage = "负责人必须来自人员库中的有效人员。"
+            return nil
+        }
+        guard item.ownerPersonIDs.count <= 1 else { statusMessage = "每个工作项只能有一个负责人。"; return nil }
+        item.plannedStartDate = item.plannedStartDate.map { WorkItemDate.normalized($0) }
+        item.plannedEndDate = item.plannedEndDate.map { WorkItemDate.normalized($0) }
+        if let start = item.plannedStartDate, let end = item.plannedEndDate, end < start {
+            statusMessage = "计划结束日期不能早于计划开始日期。"
+            return nil
+        }
+        item.updatedAt = Date()
         guard let store else {
             statusMessage = "本地数据库不可用，不能新建任务。"
             return nil
@@ -486,12 +895,17 @@ final class AppState {
         do {
             try store.createWorkItem(item)
             workItems.append(item)
-            statusMessage = "已创建待确认任务，请在待办任务池中补充截止日期。"
+            statusMessage = "已保存到任务池。"
             return item.id
         } catch {
             statusMessage = "任务保存失败：\(error.localizedDescription)"
             return nil
         }
+    }
+
+    @discardableResult
+    func createManualWorkItem(title: String = "新任务") -> WorkItem.ID? {
+        saveNewManualWorkItem(makeManualWorkItemDraft(title: title))
     }
 
     @discardableResult
@@ -522,27 +936,24 @@ final class AppState {
             statusMessage = "每个工作项只能有一个负责人，请先选择唯一负责人。"
             return false
         }
-        if updated.status != .pendingConfirmation && updated.ownerPersonIDs.count != 1 {
-            statusMessage = "待开始、进行中、已完成和已取消的任务必须有且仅有一个负责人。"
+        if updated.inboxState == .imported && updated.ownerPersonIDs.count != 1 {
+            statusMessage = "已导入工作台的任务必须有且仅有一个负责人。"
             return false
         }
         let previous = workItems[index]
         let now = Date()
         updated.plannedStartDate = updated.plannedStartDate.map { WorkItemDate.normalized($0) }
         updated.plannedEndDate = updated.plannedEndDate.map { WorkItemDate.normalized($0) }
-        if updated.status != .pendingConfirmation,
+        if updated.inboxState == .imported,
            updated.plannedStartDate == nil,
            let endDate = updated.plannedEndDate {
-            let meetingDate = updated.sourceMeetingID
-                .flatMap { meetingID in meetings.first(where: { $0.id == meetingID }) }
-                .map(workItemMeetingDate(for:))
-            updated.plannedStartDate = meetingDate ?? endDate
+            updated.plannedStartDate = endDate
         }
         if let start = updated.plannedStartDate, let end = updated.plannedEndDate, end < start {
             statusMessage = "计划结束日期不能早于计划开始日期。"
             return false
         }
-        if updated.status != .pendingConfirmation, updated.plannedEndDate == nil {
+        if updated.inboxState == .imported, updated.plannedEndDate == nil {
             statusMessage = "任务必须设置截止日期后才能进入工作台。"
             return false
         }
@@ -596,17 +1007,76 @@ final class AppState {
             return false
         }
         if item.plannedStartDate == nil {
-            let meetingDate = item.sourceMeetingID
-                .flatMap { meetingID in meetings.first(where: { $0.id == meetingID }) }
-                .map(workItemMeetingDate(for:))
-            item.plannedStartDate = meetingDate ?? WorkItemDate.normalized(endDate)
+            item.plannedStartDate = WorkItemDate.normalized(endDate)
         }
         guard let startDate = item.plannedStartDate, startDate <= endDate else {
             statusMessage = "计划结束日期不能早于计划开始日期。"
             return false
         }
-        item.status = .notStarted
+        item.inboxState = .imported
+        item.importedAt = item.importedAt ?? Date()
+        if item.status == .pendingConfirmation { item.status = .notStarted }
         return updateWorkItem(item)
+    }
+
+    @discardableResult
+    func ignoreWorkItem(_ itemID: WorkItem.ID) -> Bool {
+        guard var item = workItems.first(where: { $0.id == itemID }) else { return false }
+        item.inboxState = .ignored
+        return updateWorkItem(item)
+    }
+
+    @discardableResult
+    func returnWorkItemToInbox(_ itemID: WorkItem.ID) -> Bool {
+        guard var item = workItems.first(where: { $0.id == itemID }) else { return false }
+        item.inboxState = .pending
+        item.importedAt = nil
+        return updateWorkItem(item)
+    }
+
+    func importWorkItems(ids: [WorkItem.ID]) -> [String] {
+        var failures: [String] = []
+        for id in Set(ids).sorted() {
+            let title = workItems.first(where: { $0.id == id })?.title ?? id
+            if !confirmWorkItem(id) { failures.append("\(title)：\(statusMessage)") }
+        }
+        statusMessage = "已导入 \(Set(ids).count - failures.count) 项，\(failures.count) 项待补充。"
+        return failures
+    }
+
+    func sourceSummary(for id: WorkItem.ID) -> String {
+        let origins = workItemOriginsByID[id, default: []]
+        return origins.compactMap { origin in
+            guard let external = origin.external else { return nil }
+            var lines = ["\(origin.source.displayName) · 来源状态：\(external.sourceStatus) · 同步：\(external.syncedAt.formatted(date: .abbreviated, time: .shortened))"]
+            if let profile = dingTalk.profiles.first(where: { $0.id == external.profile }) {
+                lines.append("来源账号：\(profile.displayName)")
+            }
+            lines.append("来源标题：\(origin.rawTitle)")
+            if let deadline = origin.rawDeadline { lines.append("来源期限：\(deadline)") }
+            return lines.joined(separator: "\n")
+        }.joined(separator: "\n")
+    }
+
+    func externalSourceURLs(for id: WorkItem.ID) -> [URL] {
+        let origins = workItemOriginsByID[id, default: []]
+        return origins.compactMap { $0.external?.url.flatMap(URL.init(string:)) }
+            .filter { ["https", "http", "dingtalk"].contains($0.scheme?.lowercased() ?? "") }
+    }
+
+    private func refreshWorkItemOrigins() {
+        guard let store else { return }
+        do {
+            workItemOriginsByID = Dictionary(grouping: try store.loadAllWorkItemOrigins(), by: \.workItemID)
+        } catch { statusMessage = "任务来源读取失败：\(error.localizedDescription)" }
+    }
+
+    private func setupDingTalkIntegration() {
+        dingTalk.configure(store: store, onRefresh: { [weak self] in
+            guard let self, let store = self.store else { return }
+            do { self.workItems = try store.loadWorkItems() }
+            catch { self.statusMessage = "任务刷新失败：\(error.localizedDescription)" }
+        })
     }
 
     func setWorkbenchLaneMode(_ mode: WorkbenchLaneMode) {
@@ -682,36 +1152,23 @@ final class AppState {
             && !isMeetingRecording(selectedMeetingID)
             && !isMeetingPostprocessing(selectedMeetingID)
             && !generatingMeetingMinutesIDs.contains(selectedMeetingID)
+            && !isAudioImportActive(selectedMeetingID)
     }
 
-    var isGeneratingSelectedMeetingAnalysis: Bool {
-        guard let selectedMeetingID else { return false }
-        return generatingMeetingAnalysisIDs.contains(selectedMeetingID)
-    }
 
-    var canGenerateSelectedMeetingAnalysis: Bool {
-        guard let selectedMeetingID,
-              selectedMeetingMinutesArtifact != nil,
-              !selectedSegments.isEmpty else { return false }
-        return defaultModelSource(type: .agent) != nil
-            && !isMeetingRecording(selectedMeetingID)
-            && !isMeetingPostprocessing(selectedMeetingID)
-            && !generatingMeetingMinutesIDs.contains(selectedMeetingID)
-            && !generatingMeetingAnalysisIDs.contains(selectedMeetingID)
-    }
 
     init(
         storeFactory: () throws -> AppPersistenceStore = { try AppPersistenceStore() },
         pendingTranscriptionRootURL: URL? = nil,
         resumePendingTranscriptions: Bool = true,
         meetingMinutesGenerator: MeetingMinutesGenerator = MeetingMinutesGenerator(),
-        meetingAnalysisGenerator: MeetingAnalysisGenerator = MeetingAnalysisGenerator(),
         zentaoMCPClient: ZentaoMCPClient = ZentaoMCPClient(),
         zentaoMCPConfigurationResolver: ClaudeCodeMCPConfigurationResolver = ClaudeCodeMCPConfigurationResolver(),
-        debugLogStore: AppDebugLogStore = AppDebugLogStore()
+        debugLogStore: AppDebugLogStore = AppDebugLogStore(),
+        recordingDependencies: RecordingDependencies = RecordingDependencies()
     ) {
+        self.recordingDependencies = recordingDependencies
         self.meetingMinutesGenerator = meetingMinutesGenerator
-        self.meetingAnalysisGenerator = meetingAnalysisGenerator
         self.zentaoMCPClient = zentaoMCPClient
         self.zentaoMCPConfigurationResolver = zentaoMCPConfigurationResolver
         self.debugLogStore = debugLogStore
@@ -719,12 +1176,14 @@ final class AppState {
             rootDirectoryURL: pendingTranscriptionRootURL ?? Self.pendingTranscriptionRootURL
         )
         var persistedMicrophoneDeviceID: String?
-        var persistedMeetingAgentWorkspacePath: String?
         var shouldSeedMeetingMinutesModel = true
         var shouldPersistMeetingMinutesPromptUpgrade = false
         do {
             let store = try storeFactory()
             self.store = store
+            let loadedAudioImportJobs = try store.loadAudioImportJobs()
+            audioImportJobsByMeeting = Dictionary(uniqueKeysWithValues: loadedAudioImportJobs.jobs.map { ($0.meetingID, $0) })
+            audioImportErrorsByMeeting = loadedAudioImportJobs.errorsByMeeting
             let snapshot = try store.loadSnapshot()
             if snapshot.meetings.isEmpty {
                 meetings = snapshot.meetings
@@ -739,7 +1198,6 @@ final class AppState {
                 voiceprintSamples = snapshot.voiceprintSamples
                 diarizationRunsByMeeting = snapshot.diarizationRunsByMeeting
                 diarizationMappingsByMeeting = snapshot.diarizationMappingsByMeeting
-                meetingAgentMessagesByMeeting = snapshot.meetingAgentMessagesByMeeting
                 workItems = snapshot.workItems
                 workbenchLaneMode = WorkbenchLaneMode(rawValue: snapshot.appSettings[AppSettingKey.workbenchLaneMode] ?? "") ?? .people
                 modelSources = snapshot.modelSources
@@ -754,14 +1212,12 @@ final class AppState {
                     meetingMinutesPrompt = PostprocessPrompt.upgradedMeetingMinutesPrompt(storedMeetingMinutesPrompt)
                     shouldPersistMeetingMinutesPromptUpgrade = true
                 }
-                meetingAnalysisPrompt = snapshot.appSettings[AppSettingKey.meetingAnalysisPrompt] ?? PostprocessPrompt.meetingAnalysis
                 knowledgeBaseConfiguration = Self.decodeKnowledgeBaseConfiguration(
                     snapshot.appSettings[AppSettingKey.difyKnowledgeBaseConfiguration]
                 )
                 zentaoConfiguration = Self.decodeZentaoConfiguration(snapshot.appSettings[AppSettingKey.zentaoConfiguration])
                 currentUserPersonID = snapshot.appSettings[AppSettingKey.currentUserPersonID]
                     .flatMap { $0.isEmpty ? nil : $0 }
-                persistedMeetingAgentWorkspacePath = snapshot.appSettings[AppSettingKey.meetingAgentWorkspacePath]
                 pendingPostprocessRecoveryMeetingIDs = Self.decodePostprocessRecoveryMeetingIDs(
                     snapshot.appSettings[AppSettingKey.pendingPostprocessMeetingIDs]
                 )
@@ -782,7 +1238,6 @@ final class AppState {
                 voiceprintSamples = snapshot.voiceprintSamples
                 diarizationRunsByMeeting = snapshot.diarizationRunsByMeeting
                 diarizationMappingsByMeeting = snapshot.diarizationMappingsByMeeting
-                meetingAgentMessagesByMeeting = snapshot.meetingAgentMessagesByMeeting
                 workItems = snapshot.workItems
                 workbenchLaneMode = WorkbenchLaneMode(rawValue: snapshot.appSettings[AppSettingKey.workbenchLaneMode] ?? "") ?? .people
                 modelSources = snapshot.modelSources
@@ -797,19 +1252,18 @@ final class AppState {
                     meetingMinutesPrompt = PostprocessPrompt.upgradedMeetingMinutesPrompt(storedMeetingMinutesPrompt)
                     shouldPersistMeetingMinutesPromptUpgrade = true
                 }
-                meetingAnalysisPrompt = snapshot.appSettings[AppSettingKey.meetingAnalysisPrompt] ?? PostprocessPrompt.meetingAnalysis
                 knowledgeBaseConfiguration = Self.decodeKnowledgeBaseConfiguration(
                     snapshot.appSettings[AppSettingKey.difyKnowledgeBaseConfiguration]
                 )
                 zentaoConfiguration = Self.decodeZentaoConfiguration(snapshot.appSettings[AppSettingKey.zentaoConfiguration])
                 currentUserPersonID = snapshot.appSettings[AppSettingKey.currentUserPersonID]
                     .flatMap { $0.isEmpty ? nil : $0 }
-                persistedMeetingAgentWorkspacePath = snapshot.appSettings[AppSettingKey.meetingAgentWorkspacePath]
                 pendingPostprocessRecoveryMeetingIDs = Self.decodePostprocessRecoveryMeetingIDs(
                     snapshot.appSettings[AppSettingKey.pendingPostprocessMeetingIDs]
                 )
                 persistedMicrophoneDeviceID = snapshot.appSettings[AppSettingKey.microphoneDeviceID]
                 shouldSeedMeetingMinutesModel = snapshot.appSettings[AppSettingKey.meetingMinutesModelSeeded] != "true"
+                statusMessage = "本地会议资料已加载。"
             }
         } catch {
             store = nil
@@ -826,7 +1280,6 @@ final class AppState {
             voiceprintSamples = defaults.voiceprintSamples
             diarizationRunsByMeeting = defaults.diarizationRunsByMeeting
             diarizationMappingsByMeeting = defaults.diarizationMappingsByMeeting
-            meetingAgentMessagesByMeeting = defaults.meetingAgentMessagesByMeeting
             workItems = defaults.workItems
             workbenchLaneMode = .people
             modelSources = defaults.modelSources
@@ -835,21 +1288,16 @@ final class AppState {
             )
             postprocessPrompt = defaults.appSettings[AppSettingKey.postprocessPrompt] ?? PostprocessPrompt.defaultMouthFillerCleanup
             meetingMinutesPrompt = defaults.appSettings[AppSettingKey.meetingMinutesPrompt] ?? PostprocessPrompt.meetingMinutes
-            meetingAnalysisPrompt = defaults.appSettings[AppSettingKey.meetingAnalysisPrompt] ?? PostprocessPrompt.meetingAnalysis
             knowledgeBaseConfiguration = Self.decodeKnowledgeBaseConfiguration(
                 defaults.appSettings[AppSettingKey.difyKnowledgeBaseConfiguration]
             )
             zentaoConfiguration = Self.decodeZentaoConfiguration(defaults.appSettings[AppSettingKey.zentaoConfiguration])
             currentUserPersonID = nil
-            persistedMeetingAgentWorkspacePath = defaults.appSettings[AppSettingKey.meetingAgentWorkspacePath]
             pendingPostprocessRecoveryMeetingIDs = []
             persistedMicrophoneDeviceID = defaults.appSettings[AppSettingKey.microphoneDeviceID]
             shouldSeedMeetingMinutesModel = false
             statusMessage = "本地数据库不可用：\(error.localizedDescription)。为避免数据丢失，已禁用录音和编辑。"
         }
-        meetingAgentWorkspacePath = Self.normalizedMeetingAgentWorkspacePath(
-            persistedMeetingAgentWorkspacePath
-        )
         if shouldPersistMeetingMinutesPromptUpgrade {
             persistAppSetting(AppSettingKey.meetingMinutesPrompt, value: meetingMinutesPrompt)
             persistAppSetting(
@@ -872,21 +1320,19 @@ final class AppState {
         refreshMicrophoneDevices(preferredDeviceID: persistedMicrophoneDeviceID)
         migrateExampleASRToLocalDefaultIfNeeded()
         disableExamplePostprocessSourceIfNeeded()
-        _ = shouldSeedMeetingMinutesModel // 旧配置仅保留兼容；会议纪要现由 Agent 生成。
+        _ = shouldSeedMeetingMinutesModel // 保留旧配置键，现有模型继续用于本地纪要。
         enforceSingleEnabledASRSourceIfNeeded()
         refreshVisibleMeetings()
         refreshPermissionStatus()
         refreshExportPreview()
         restoreMeetingMinutesArtifacts()
-        restoreMeetingAnalysisArtifacts()
-        restoreWorkItemsIfNeeded()
         restoreFollowUps()
         refreshDebugLogPage()
         appendDebugLog(category: "应用", message: "应用启动，已加载 \(meetings.count) 场会议。")
-        recoverInterruptedMeetingAgentMessages()
         if resumePendingTranscriptions {
             Task { [weak self] in
                 await self?.resumeBackgroundProcessingIfNeeded()
+                await self?.resumeAudioImportsIfNeeded()
             }
         }
     }
@@ -921,12 +1367,7 @@ final class AppState {
             return
         }
         let mcpConfigURL = selection.configURL
-        let runID = UUID().uuidString
-        let runtime = PiAgentRuntimeConfiguration(
-            workingDirectoryURL: FileManager.default.temporaryDirectory.appendingPathComponent("tinglan-zentao-probe-\(runID)", isDirectory: true),
-            sessionDirectoryURL: Self.meetingAgentSessionRootURL.appendingPathComponent("ZentaoProbe", isDirectory: true).appendingPathComponent(runID, isDirectory: true),
-            sessionName: "禅道 MCP 权限测试"
-        )
+        let runtime = FileManager.default.temporaryDirectory
         zentaoMCPTestRunning = true
         zentaoMCPTestMessage = "测试中…"
         zentaoMCPTestDiagnostic = nil
@@ -935,7 +1376,7 @@ final class AppState {
             defer {
                 self.zentaoMCPTestRunning = false
                 if let mcpConfigURL { try? FileManager.default.removeItem(at: mcpConfigURL) }
-                try? FileManager.default.removeItem(at: runtime.workingDirectoryURL)
+                try? FileManager.default.removeItem(at: runtime)
             }
             do {
                 let result = try await self.zentaoMCPClient.probe(runtime: runtime, mcpConfigURL: mcpConfigURL)
@@ -963,7 +1404,7 @@ final class AppState {
             statusMessage = "任务必须完成项目、执行、负责人和计划起止时间匹配后才能交接。"
             return
         }
-        let runtime = meetingAgentRuntimeConfiguration(meeting: meeting)
+        let runtime = FileManager.default.temporaryDirectory
         let selection: ClaudeCodeMCPConfigurationSelection
         do {
             selection = try makeZentaoMCPConfigSelection()
@@ -1007,7 +1448,7 @@ final class AppState {
         }
         guard followUpMatchingMeetingIDs.insert(meetingID).inserted else { return }
         followUpErrorsByMeeting[meetingID] = nil
-        let runtime = meetingAgentRuntimeConfiguration(meeting: meeting)
+        let runtime = FileManager.default.temporaryDirectory
         let selection: ClaudeCodeMCPConfigurationSelection
         do {
             selection = try makeZentaoMCPConfigSelection()
@@ -1221,6 +1662,21 @@ final class AppState {
         statusMessage = "会议标题已保存。"
     }
 
+    func searchMeetings(query: String) -> [Meeting] {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidates = Self.visibleMeetings(from: meetings, limit: meetings.count)
+        guard !query.isEmpty else { return candidates }
+        return candidates.filter { meeting in
+            let metadata = [meeting.title, meeting.status.displayName, meeting.captureSource.displayName]
+            if metadata.contains(where: { $0.localizedCaseInsensitiveContains(query) }) { return true }
+            if segmentsByMeeting[meeting.id, default: []].contains(where: {
+                $0.rawText.localizedCaseInsensitiveContains(query) || $0.finalText.localizedCaseInsensitiveContains(query)
+            }) { return true }
+            if notesByMeeting[meeting.id, default: []].contains(where: { $0.body.localizedCaseInsensitiveContains(query) }) { return true }
+            return meetingMinutesArtifacts[meeting.id]?.displayMarkdown.localizedCaseInsensitiveContains(query) == true
+        }
+    }
+
     func loadMoreMeetings() {
         visibleMeetingLimit += Self.meetingPageSize
         refreshVisibleMeetings()
@@ -1392,11 +1848,8 @@ final class AppState {
         postprocessingTasks.removeValue(forKey: meetingID)
         meetingMinutesGenerationTasks[meetingID]?.cancel()
         meetingMinutesGenerationTasks.removeValue(forKey: meetingID)
-        meetingAnalysisTasks[meetingID]?.cancel()
-        meetingAnalysisTasks.removeValue(forKey: meetingID)
         postprocessingMeetingIDs.remove(meetingID)
         generatingMeetingMinutesIDs.remove(meetingID)
-        generatingMeetingAnalysisIDs.remove(meetingID)
         _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
         appendDebugLog(category: "归档", message: "检测到外部归档，已取消正在运行的会议任务。", meetingID: meetingID)
     }
@@ -1428,14 +1881,7 @@ final class AppState {
             noteImagesByMeeting.removeValue(forKey: meetingID)
             diarizationRunsByMeeting.removeValue(forKey: meetingID)
             diarizationMappingsByMeeting.removeValue(forKey: meetingID)
-            meetingAgentResponseTasks[meetingID]?.cancel()
-            meetingAgentResponseTasks.removeValue(forKey: meetingID)
-            meetingAgentRespondingIDs.remove(meetingID)
-            meetingAgentContextNotices.removeValue(forKey: meetingID)
-            meetingAgentMessagesByMeeting.removeValue(forKey: meetingID)
             meetingMinutesArtifacts.removeValue(forKey: meetingID)
-            meetingAnalysisArtifacts.removeValue(forKey: meetingID)
-            generatingMeetingAnalysisIDs.remove(meetingID)
             workItems = (try? store.loadWorkItems()) ?? workItems.filter { $0.sourceMeetingID != meetingID }
             recentlyCompletedMeetingIDs.remove(meetingID)
             if selectedMeetingID == meetingID {
@@ -1831,58 +2277,92 @@ final class AppState {
         }
         statusMessage = "正在预热转写模型。"
 
-        let capture = makeCaptureSession(for: source)
-        activeCapture = capture
+        beginCaptureStartup(meetingID: recordingMeetingID, source: source, resuming: false)
+    }
 
-        Task {
+    private func beginCaptureStartup(meetingID: Meeting.ID, source: CaptureSource, resuming: Bool) {
+        let capture = makeCaptureSession(for: source)
+        let captureID = UUID()
+        activeCaptureID = captureID
+        isResumingCapture = resuming
+        captureCallbackBuffer = CaptureCallbackBuffer()
+        activeCapture = capture
+        recordingStartupTask = Task {
             do {
+                guard activeCaptureID == captureID, !Task.isCancelled else { return }
                 try await warmUpRealtimeModels()
+                guard activeCaptureID == captureID, !Task.isCancelled else { return }
                 statusMessage = "模型预热完成，正在启动\(source.displayName)采集。"
-                try await capture.start(callbacks: makeAudioCaptureCallbacks())
-                let intervalStartedAt = Date()
-                updateMeeting(id: recordingMeetingID) { meeting in
+                try await capture.start(callbacks: makeAudioCaptureCallbacks(captureID: captureID))
+                guard activeCaptureID == captureID, !Task.isCancelled else {
+                    // 某些采集器不会响应任务取消；迟到启动只清理它自己。
+                    await capture.stop()
+                    return
+                }
+                updateMeeting(id: meetingID) { meeting in
                     meeting.status = .recording
                     meeting.captureSource = source
-                    MeetingRecordingTimeline.beginInterval(
-                        for: &meeting,
-                        at: intervalStartedAt
-                    )
+                    MeetingRecordingTimeline.beginInterval(for: &meeting, at: Date())
                 }
+                recordingStartupTask = nil
                 recordingStartupState = .recording
                 recordingStartupError = nil
                 canSwitchFailedStartToMicrophone = false
+                pausedCaptureSource = nil
                 statusMessage = "\(source.displayName)采集中。"
-            } catch let error as RecordingStartupError {
-                activeCapture = nil
-                activeRecordingMeetingID = nil
-                finishMeetingAudioWriter()
-                await capture.stop()
-                captureCallbackBuffer.reset()
-                updateMeeting(id: recordingMeetingID) { meeting in
-                    meeting.status = .draft
-                }
-                inputLevel = 0
-                setRecordingStartFailure(error.localizedDescription, canSwitchToMicrophone: false)
             } catch {
-                activeCapture = nil
-                activeRecordingMeetingID = nil
-                finishMeetingAudioWriter()
                 await capture.stop()
+                guard activeCaptureID == captureID else { return }
+                activeCaptureID = nil
+                activeCapture = nil
+                recordingStartupTask = nil
                 captureCallbackBuffer.reset()
-                updateMeeting(id: recordingMeetingID) { meeting in
-                    meeting.status = .draft
-                }
                 inputLevel = 0
-                setRecordingStartFailure(
-                    RecordingStartupFailureMessage.captureStart(source: source, detail: errorDescription(from: error)),
-                    canSwitchToMicrophone: false
-                )
+                let message = error is RecordingStartupError
+                    ? error.localizedDescription
+                    : RecordingStartupFailureMessage.captureStart(source: source, detail: errorDescription(from: error))
+                if resuming {
+                    recordingStartupState = .paused
+                    recordingStartupError = message
+                    statusMessage = message
+                } else {
+                    activeRecordingMeetingID = nil
+                    finishMeetingAudioWriter()
+                    updateMeeting(id: meetingID) { $0.status = .draft }
+                    setRecordingStartFailure(message, canSwitchToMicrophone: false)
+                }
             }
         }
     }
 
+    func cancelRecordingStartup() {
+        guard recordingStartupState == .starting, activeCaptureID != nil else { return }
+        let capture = activeCapture
+        let resuming = isResumingCapture
+        // 先失效身份，再取消任务和设备；此后旧任务和回调均不能写入当前会话。
+        activeCaptureID = nil
+        recordingStartupTask?.cancel()
+        recordingStartupTask = nil
+        activeCapture = nil
+        captureCallbackBuffer.reset()
+        recordingStartupError = nil
+        canSwitchFailedStartToMicrophone = false
+        inputLevel = 0
+        if resuming {
+            recordingStartupState = .paused
+            statusMessage = "已取消继续录音，原录音保持暂停。"
+        } else {
+            finishMeetingAudioWriter()
+            activeRecordingMeetingID = nil
+            recordingElapsedMs = 0
+            recordingStartupState = .idle
+            statusMessage = "已取消启动录音。"
+        }
+        Task { await capture?.stop() }
+    }
+
     func refreshPermissionStatus() {
-        permissionSnapshot = CapturePermissionSnapshot(
+        permissionSnapshot = recordingDependencies.permissions?() ?? CapturePermissionSnapshot(
             microphone: permissionService.microphoneStatus(),
             screenRecording: permissionService.screenRecordingStatus()
         )
@@ -1979,8 +2459,9 @@ final class AppState {
             drainCaptureCallbackBuffer()
             flushLiveChunkAccumulator()
             if let activeRecordingMeetingID {
-                await waitForPendingLiveTranscription(meetingID: activeRecordingMeetingID)
+                await waitForPendingTranscriptionWrites(meetingID: activeRecordingMeetingID)
             }
+            activeCaptureID = nil
             // pause 后立刻把 WAV header + PCM 落盘，避免硬崩后留下头字段过期的 WAV。
             do {
                 try meetingAudioWriters?.flush()
@@ -2041,49 +2522,14 @@ final class AppState {
         isStoppingCapture = false
         statusMessage = "正在继续录音，预热转写模型。"
 
-        let capture = makeCaptureSession(for: source)
-        activeCapture = capture
-        Task {
-            do {
-                try await warmUpRealtimeModels()
-                statusMessage = "模型预热完成，正在继续\(source.displayName)采集。"
-                try await capture.start(callbacks: makeAudioCaptureCallbacks())
-                let intervalStartedAt = Date()
-                updateMeeting(id: recordingMeetingID) { meeting in
-                    meeting.status = .recording
-                    meeting.captureSource = source
-                    MeetingRecordingTimeline.beginInterval(
-                        for: &meeting,
-                        at: intervalStartedAt
-                    )
-                }
-                recordingStartupState = .recording
-                recordingStartupError = nil
-                canSwitchFailedStartToMicrophone = false
-                pausedCaptureSource = nil
-                statusMessage = "\(source.displayName)采集中。"
-            } catch let error as RecordingStartupError {
-                activeCapture = nil
-                await capture.stop()
-                captureCallbackBuffer.reset()
-                recordingStartupState = .paused
-                inputLevel = 0
-                recordingStartupError = error.localizedDescription
-                statusMessage = error.localizedDescription
-            } catch {
-                activeCapture = nil
-                await capture.stop()
-                captureCallbackBuffer.reset()
-                recordingStartupState = .paused
-                inputLevel = 0
-                let message = RecordingStartupFailureMessage.captureStart(source: source, detail: errorDescription(from: error))
-                recordingStartupError = message
-                statusMessage = message
-            }
-        }
+        beginCaptureStartup(meetingID: recordingMeetingID, source: source, resuming: true)
     }
 
     func stopRecordingPreview() {
+        if recordingStartupState == .starting {
+            cancelRecordingStartup()
+            return
+        }
         guard !isCaptureTransitioning else {
             statusMessage = "录音状态正在切换，请稍候。"
             return
@@ -2123,13 +2569,19 @@ final class AppState {
             await capture?.stop()
             drainCaptureCallbackBuffer()
             flushLiveChunkAccumulator()
+            activeCaptureID = nil
             if let stoppingMeetingID {
-                await waitForPendingLiveTranscription(meetingID: stoppingMeetingID)
+                await waitForPendingTranscriptionWrites(meetingID: stoppingMeetingID)
             }
             finishMeetingAudioWriter()
             activeRecordingMeetingID = nil
             if let stoppingMeetingID {
-                finalizeStoppedMeeting(meetingID: stoppingMeetingID)
+                // 采集和音频保存已完成；后台 ASR 不再占用录音切换锁。
+                recordingFinalizationTasks[stoppingMeetingID] = Task {
+                    await waitForPendingLiveTranscription(meetingID: stoppingMeetingID)
+                    recordingFinalizationTasks[stoppingMeetingID] = nil
+                    finalizeStoppedMeeting(meetingID: stoppingMeetingID)
+                }
             } else {
                 statusMessage = "录音已停止。录音文件已保存，可在会议详情回放。"
             }
@@ -2215,6 +2667,10 @@ final class AppState {
         guard let selectedMeetingID,
               let meeting = meetings.first(where: { $0.id == selectedMeetingID }) else {
             statusMessage = "请先选择会议。"
+            return
+        }
+        guard !isMeetingAudioImporting(selectedMeetingID) else {
+            statusMessage = "音频导入进行中，不能重新转写。"
             return
         }
         guard !isMeetingContentLocked(selectedMeetingID) else {
@@ -2367,7 +2823,7 @@ final class AppState {
             exportPreview = ""
             return
         }
-        exportPreview = MarkdownExporter().export(meeting: selectedMeeting, segments: selectedSegments)
+        exportPreview = MarkdownExporter().export(meeting: selectedMeeting, segments: selectedSegments, version: transcriptExportVersion)
     }
 
     func chooseTranscriptFileForImport(onImported: @escaping (Meeting.ID) -> Void) {
@@ -2485,7 +2941,7 @@ final class AppState {
             statusMessage = "请先选择会议。"
             return
         }
-        let markdown = MarkdownExporter().export(meeting: selectedMeeting, segments: selectedSegments)
+        let markdown = MarkdownExporter().export(meeting: selectedMeeting, segments: selectedSegments, version: transcriptExportVersion)
         guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             statusMessage = "当前会议没有可导出的 Markdown 内容。"
             return
@@ -2529,14 +2985,6 @@ final class AppState {
         }
     }
 
-    func refreshSelectedMeetingAnalysis() {
-        guard let selectedMeetingID else { return }
-        do {
-            meetingAnalysisArtifacts[selectedMeetingID] = try meetingAnalysisGenerator.load(meetingID: selectedMeetingID)
-        } catch {
-            statusMessage = "AI 分析会议纪要读取失败：\(error.localizedDescription)"
-        }
-    }
 
     private func restoreMeetingMinutesArtifacts() {
         var legacyFallbackArtifacts: [Meeting.ID: MeetingMinutesArtifact] = [:]
@@ -2575,19 +3023,6 @@ final class AppState {
         return true
     }
 
-    private func restoreMeetingAnalysisArtifacts() {
-        for meeting in meetings {
-            do {
-                if let artifact = try meetingAnalysisGenerator.load(meetingID: meeting.id) {
-                    meetingAnalysisArtifacts[meeting.id] = artifact
-                }
-            } catch where meeting.id == selectedMeetingID {
-                statusMessage = "AI 分析会议纪要读取失败：\(error.localizedDescription)"
-            } catch {
-                continue
-            }
-        }
-    }
 
     private func restoreWorkItemsIfNeeded() {
         guard let store else { return }
@@ -2600,6 +3035,12 @@ final class AppState {
         }
         do {
             try store.mergeGeneratedWorkItems(candidates)
+            for (meetingID, artifact) in meetingMinutesArtifacts {
+                try store.reconcileMinutesWorkItems(
+                    meetingID: meetingID,
+                    activeSourceKeys: Set(artifact.document.actions.map { $0.sourceKey(meetingID: meetingID) })
+                )
+            }
             workItems = try store.loadWorkItems()
             normalizeWorkItemReadinessIfNeeded()
         } catch {
@@ -2607,19 +3048,52 @@ final class AppState {
         }
     }
 
-    private func syncWorkItems(for meetingID: Meeting.ID) {
-        guard let meeting = meetings.first(where: { $0.id == meetingID }), let store else { return }
-        var candidates = workItemCandidates(for: meeting)
-        if let todos = try? store.loadMeetingTodos(meetingID: meetingID) {
-            candidates.append(contentsOf: todos.map { workItemCandidate(from: $0, meeting: meeting) })
-        }
+    @discardableResult
+    private func syncWorkItems(for meetingID: Meeting.ID) -> Bool {
         do {
+            guard let meeting = meetings.first(where: { $0.id == meetingID }), let store else {
+                throw AppStatePersistenceError.unavailable
+            }
+            var candidates = workItemCandidates(for: meeting)
+            let todos = try store.loadMeetingTodos(meetingID: meetingID)
+            candidates.append(contentsOf: todos.map { workItemCandidate(from: $0, meeting: meeting) })
             try store.mergeGeneratedWorkItems(candidates)
+            if let artifact = meetingMinutesArtifacts[meetingID] {
+                try store.reconcileMinutesWorkItems(
+                    meetingID: meetingID,
+                    activeSourceKeys: Set(artifact.document.actions.map { $0.sourceKey(meetingID: meetingID) })
+                )
+            }
             workItems = try store.loadWorkItems()
             normalizeWorkItemReadinessIfNeeded()
         } catch {
-            statusMessage = "工作台任务同步失败：\(error.localizedDescription)"
+            let reason: String
+            switch error {
+            case DatabaseError.openFailed(let detail), DatabaseError.executeFailed(let detail),
+                 DatabaseError.prepareFailed(let detail), DatabaseError.stepFailed(let detail):
+                reason = detail
+            default:
+                reason = errorDescription(from: error)
+            }
+            workItemSyncErrorsByMeeting[meetingID] = reason
+            statusMessage = "工作台任务同步失败：\(reason)。可点击重试任务同步。"
+            appendDebugLog(category: "任务", message: statusMessage, meetingID: meetingID)
+            return false
         }
+        workItemSyncErrorsByMeeting[meetingID] = nil
+        return true
+    }
+
+    @discardableResult
+    func retryMeetingWorkItemSync(meetingID: Meeting.ID) -> Bool {
+        guard !isMeetingContentLocked(meetingID) else { return false }
+        let succeeded = syncWorkItems(for: meetingID)
+        if succeeded { statusMessage = "工作台任务同步完成。" }
+        return succeeded
+    }
+
+    private func setMinutesCompletionMessage(_ message: String, meetingID: Meeting.ID) {
+        statusMessage = message
     }
 
     private func workItemCandidates(for meeting: Meeting) -> [WorkItemImportCandidate] {
@@ -2629,10 +3103,96 @@ final class AppState {
                 workItemCandidate(from: action, index: index, meeting: meeting)
             })
         }
-        if let analysis = meetingAnalysisArtifacts[meeting.id]?.document {
-            candidates.append(contentsOf: analysis.todos.map { workItemCandidate(from: $0, meeting: meeting) })
-        }
         return candidates
+    }
+
+    func saveMeetingMinutesDocument(expected: MeetingMinutesDocument, edited: MeetingMinutesDocument) throws {
+        let meetingID = expected.meetingID
+        guard selectedMeetingID == meetingID,
+              let meeting = meetings.first(where: { $0.id == meetingID }), !meeting.isArchived,
+              !isMeetingContentLocked(meetingID), !isMeetingRecording(meetingID),
+              let original = meetingMinutesArtifacts[meetingID], original.document == expected,
+              edited.meetingID == meetingID else {
+            throw MeetingMinutesEditError.message("会议正在处理或纪要已变化，请保留草稿并重新打开后核对。")
+        }
+        guard try meetingMinutesGenerator.load(meetingID: meetingID)?.document == expected else {
+            throw MeetingMinutesEditError.message("磁盘中的纪要已变化，请保留草稿并重新打开后核对。")
+        }
+        var document = edited
+        document.title = document.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !document.title.isEmpty else { throw MeetingMinutesEditError.message("纪要标题不能为空。") }
+        // 待办有独立编辑器；正文编辑不得覆盖同时维护的待办内容。
+        if var topics = document.mainTopics {
+            let previousTopics = expected.mainTopics ?? []
+            for index in topics.indices where previousTopics.indices.contains(index) {
+                if topics[index].details != previousTopics[index].details {
+                    // 旧模型的结构化步骤优先于正文显示；人工重写后不能继续展示旧步骤。
+                    topics[index].discussionSteps = nil
+                    if topics[index].discussionProcess == previousTopics[index].discussionProcess {
+                        topics[index].discussionProcess = nil
+                    }
+                }
+            }
+            document.mainTopics = topics
+        }
+        document.actions = expected.actions
+        document.actionsManuallyEdited = expected.actionsManuallyEdited
+        document.manuallyEditedAt = Date()
+        let updated = meetingMinutesGenerator.replacingDocument(document, in: original)
+        try meetingMinutesGenerator.save(updated)
+        meetingMinutesArtifacts[meetingID] = updated
+        statusMessage = "纪要正文已保存，导出内容已同步更新。"
+    }
+
+    func saveMeetingMinutesAction(
+        meetingID: String,
+        actionIndex: Int,
+        expectedDocument: MeetingMinutesDocument,
+        editedAction: MeetingMinutesAction,
+        ownerPersonID: String?,
+        statusChanged: Bool
+    ) throws {
+        guard selectedMeetingID == meetingID,
+              let meeting = meetings.first(where: { $0.id == meetingID }), !meeting.isArchived,
+              !isMeetingContentLocked(meetingID), !isMeetingRecording(meetingID),
+              let original = meetingMinutesArtifacts[meetingID], original.document == expectedDocument,
+              expectedDocument.actions.indices.contains(actionIndex),
+              expectedDocument.meetingID == meetingID else {
+            throw MeetingMinutesEditError.message("会议正在处理或纪要已变化，请重新打开后编辑待办。")
+        }
+        guard isPersistenceAvailable,
+              try meetingMinutesGenerator.load(meetingID: meetingID)?.document == expectedDocument else {
+            throw MeetingMinutesEditError.message("纪要无法保存或磁盘内容已变化，请重新打开后核对。")
+        }
+        let previous = expectedDocument.actions[actionIndex]
+        var action = editedAction
+        action.action = action.action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !action.action.isEmpty else { throw MeetingMinutesEditError.message("待办内容不能为空。") }
+        action.id = previous.id ?? UUID().uuidString
+        action.evidence = previous.evidence
+        if let ownerPersonID, !ownerPersonID.isEmpty {
+            guard let person = people.first(where: { $0.id == ownerPersonID && $0.isActive }) else {
+                throw MeetingMinutesEditError.message("所选人员已不可用，请重新输入负责人。")
+            }
+            action.owners = [person.displayName]
+        } else if ownerPersonID == "" {
+            action.owners = ["待确认"]
+        }
+        if !statusChanged { action.status = previous.status }
+        let deadline = action.deadline.trimmingCharacters(in: .whitespacesAndNewlines)
+        action.deadline = deadline.isEmpty ? "待确认" : deadline
+        if action.owners.isEmpty { action.owners = ["待确认"] }
+        var document = expectedDocument
+        document.actions[actionIndex] = action
+        document.actionsManuallyEdited = true
+        let updated = meetingMinutesGenerator.replacingDocument(document, in: original)
+        try meetingMinutesGenerator.save(updated)
+        meetingMinutesArtifacts[meetingID] = updated
+        statusMessage = "会议待办已保存。"
+    }
+
+    private static func legacyMinutesSourceKey(action: MeetingMinutesAction, meetingID: String) -> String {
+        return "minutes:\(meetingID):\(action.legacyFingerprint)"
     }
 
     private func workItemCandidate(
@@ -2644,11 +3204,8 @@ final class AppState {
         let deadline = action.deadline.trimmingCharacters(in: .whitespacesAndNewlines)
         let meetingDate = workItemMeetingDate(for: meeting)
         let endDate = WorkItemDateParser.parse(deadline, referenceDate: meetingDate)
-            ?? WorkItemDate.addingDays(meetingDate, 7)
         let detail = action.dependencies?.filter { !$0.isEmpty }.joined(separator: "；") ?? ""
-        let fingerprint = [action.action, action.owners.joined(separator: "、"), deadline, action.deliverable ?? ""]
-            .joined(separator: "|")
-        let sourceKey = "minutes:\(meeting.id):\(Self.sha256(Data(fingerprint.utf8)))"
+        let sourceKey = action.sourceKey(meetingID: meeting.id)
         let item = WorkItem(
             title: action.action,
             detail: detail,
@@ -2657,13 +3214,14 @@ final class AppState {
             ownerPersonIDs: owners.ids,
             ownerNameHints: owners.hints,
             sourceDeadlineText: deadline.isEmpty ? nil : deadline,
-            plannedStartDate: meetingDate,
+            plannedStartDate: nil,
             plannedEndDate: endDate,
             status: .pendingConfirmation,
             sourceMeetingID: meeting.id,
             sourceMeetingTitle: meeting.title,
             source: .meetingMinutes,
-            createdAt: meeting.createdAt
+            createdAt: meeting.createdAt,
+            inboxState: .pending
         )
         let origin = WorkItemOrigin(
             workItemID: item.id,
@@ -2673,46 +3231,6 @@ final class AppState {
             meetingTitle: meeting.title,
             rawTitle: action.action,
             rawOwnerNames: action.owners,
-            rawDeadline: deadline.isEmpty ? nil : deadline,
-            createdAt: meeting.createdAt
-        )
-        return WorkItemImportCandidate(item: item, origin: origin)
-    }
-
-    private func workItemCandidate(
-        from todo: MeetingAnalysisTodo,
-        meeting: Meeting
-    ) -> WorkItemImportCandidate {
-        let ownerNames = todo.owner == "待确认" ? [] : [todo.owner]
-        let owners = resolveSingleWorkItemOwner(ownerNames)
-        let deadline = todo.deadline.trimmingCharacters(in: .whitespacesAndNewlines)
-        let meetingDate = workItemMeetingDate(for: meeting)
-        let endDate = WorkItemDateParser.parse(deadline, referenceDate: meetingDate)
-            ?? WorkItemDate.addingDays(meetingDate, 7)
-        let item = WorkItem(
-            title: todo.item,
-            detail: todo.task,
-            deliverable: todo.deliverable,
-            acceptanceCriteria: todo.assignmentBasis,
-            ownerPersonIDs: owners.ids,
-            ownerNameHints: owners.hints,
-            sourceDeadlineText: deadline.isEmpty || deadline == "待确认" ? nil : deadline,
-            plannedStartDate: meetingDate,
-            plannedEndDate: endDate,
-            status: .pendingConfirmation,
-            sourceMeetingID: meeting.id,
-            sourceMeetingTitle: meeting.title,
-            source: .meetingAnalysis,
-            createdAt: meeting.createdAt
-        )
-        let origin = WorkItemOrigin(
-            workItemID: item.id,
-            source: .meetingAnalysis,
-            sourceKey: "analysis:\(meeting.id):\(todo.id)",
-            meetingID: meeting.id,
-            meetingTitle: meeting.title,
-            rawTitle: todo.item,
-            rawOwnerNames: ownerNames,
             rawDeadline: deadline.isEmpty ? nil : deadline,
             createdAt: meeting.createdAt
         )
@@ -2730,7 +3248,6 @@ final class AppState {
         let deadline = todo.deadline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let meetingDate = workItemMeetingDate(for: meeting)
         let endDate = WorkItemDateParser.parse(deadline, referenceDate: meetingDate)
-            ?? WorkItemDate.addingDays(meetingDate, 7)
         let item = WorkItem(
             title: todo.title,
             detail: todo.detail,
@@ -2739,13 +3256,14 @@ final class AppState {
             ownerPersonIDs: owners.ids,
             ownerNameHints: owners.hints,
             sourceDeadlineText: deadline.isEmpty ? nil : deadline,
-            plannedStartDate: meetingDate,
+            plannedStartDate: nil,
             plannedEndDate: endDate,
             status: .pendingConfirmation,
             sourceMeetingID: meeting.id,
             sourceMeetingTitle: meeting.title,
             source: .meetingAgent,
-            createdAt: todo.createdAt
+            createdAt: todo.createdAt,
+            inboxState: .pending
         )
         let origin = WorkItemOrigin(
             workItemID: item.id,
@@ -2821,24 +3339,6 @@ final class AppState {
                 changed = true
             }
 
-            if item.plannedEndDate == nil, let startDate = item.plannedStartDate {
-                item.plannedEndDate = WorkItemDate.addingDays(startDate, 7)
-                changed = true
-            }
-
-            let hasValidDates: Bool = {
-                guard let end = item.plannedEndDate else { return false }
-                let start = item.plannedStartDate ?? end
-                return WorkItemDate.normalized(start) <= WorkItemDate.normalized(end)
-            }()
-            if item.status != .completed,
-               item.status != .cancelled,
-               (!hasValidDates || item.ownerPersonIDs.count != 1),
-               item.status != .pendingConfirmation {
-                item.status = .pendingConfirmation
-                changed = true
-            }
-
             guard changed else { continue }
             item.updatedAt = Date()
             if (try? store.updateWorkItem(item)) != nil {
@@ -2858,19 +3358,23 @@ final class AppState {
             .lowercased()
     }
 
-    func generateSelectedMeetingMinutes(additionalPrompt: String = "") {
+    func generateSelectedMeetingMinutes(additionalPrompt: String = "", preserveManualActions: Bool = true, replaceManualContent: Bool = false) {
         guard let meeting = selectedMeeting else {
             statusMessage = "请先选择会议。"
             return
         }
         let meetingID = meeting.id
+        if meetingMinutesArtifacts[meetingID]?.document.manuallyEditedAt != nil && !replaceManualContent {
+            statusMessage = "纪要已有人工编辑，请确认替换后再重新整理。"
+            return
+        }
         let segments = selectedSegments
         guard !segments.isEmpty else {
             statusMessage = "当前会议没有转写内容，无法生成会议纪要。"
             return
         }
         guard let source = defaultModelSource(type: .agent) else {
-            statusMessage = "请先在模型配置中新增、启用并测试 Agent 模型。"
+            statusMessage = "请先在模型配置中新增、启用并测试纪要模型。"
             return
         }
         if let visionWarning = selectedMeetingMinutesVisionWarning {
@@ -2925,7 +3429,9 @@ final class AppState {
                     source: source,
                     prompt: self.meetingMinutesPrompt,
                     additionalPrompt: additionalPrompt,
-                    notes: notes
+                    notes: notes,
+                    preserveManualActions: preserveManualActions,
+                    replaceManualContent: replaceManualContent
                 )
                 guard !Task.isCancelled,
                       let currentMeeting = self.meetings.first(where: { $0.id == meetingID }),
@@ -2934,8 +3440,7 @@ final class AppState {
                     return
                 }
                 self.meetingMinutesArtifacts[meetingID] = artifact
-                self.matchFollowUps(meetingID: meetingID)
-                self.syncWorkItems(for: meetingID)
+                // 外部系统交接不属于会议整理流程。
                 self.persistMeetingNoteVisionResults(artifact.noteVisionResults)
                 self.persistMeetingNoteVisionFailures(artifact.noteVisionFailures)
                 _ = self.setPostprocessRecoveryPending(false, meetingID: meetingID)
@@ -2952,9 +3457,9 @@ final class AppState {
                     let imageMessage = artifact.noteVisionFailures.isEmpty
                         ? ""
                         : "；\(artifact.noteVisionFailures.count) 张图片识别失败，已保留原因且未影响纪要生成"
-                    self.statusMessage = "会议纪要已生成\(titleMessage)\(imageMessage)，可预览或导出 MD、HTML。"
+                    self.setMinutesCompletionMessage("会议纪要已生成\(titleMessage)\(imageMessage)，可预览或导出 MD、HTML。", meetingID: meetingID)
                 } catch {
-                    self.statusMessage = "会议纪要已生成，但标题更新失败：\(error.localizedDescription)。"
+                    self.setMinutesCompletionMessage("会议纪要已生成，但标题更新失败：\(error.localizedDescription)。", meetingID: meetingID)
                 }
                 self.appendDebugLog(category: "纪要", message: "手动纪要生成完成。", meetingID: meetingID)
             } catch is CancellationError {
@@ -2986,10 +3491,12 @@ final class AppState {
         )
         panel.allowedContentTypes = [format.contentType]
         panel.canCreateDirectories = true
+        let meetingID = artifact.document.meetingID
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             do {
-                try format.content(from: artifact).write(to: url, atomically: true, encoding: .utf8)
+                let content = try self.latestMeetingMinutesExportContent(meetingID: meetingID, format: format)
+                try content.write(to: url, atomically: true, encoding: .utf8)
                 Task { @MainActor in
                     self.statusMessage = "会议纪要 \(format.displayName) 已导出：\(url.path)。"
                 }
@@ -2999,6 +3506,14 @@ final class AppState {
                 }
             }
         }
+    }
+
+    func latestMeetingMinutesExportContent(meetingID: String, format: MeetingMinutesExportFormat) throws -> String {
+        guard let meeting = meetings.first(where: { $0.id == meetingID }), !meeting.isArchived,
+              let artifact = meetingMinutesArtifacts[meetingID] else {
+            throw MeetingMinutesEditError.message("会议纪要已不可用，请重新打开会议后导出。")
+        }
+        return format.content(from: artifact)
     }
 
     func previewSelectedMeetingMinutesHTML() {
@@ -3014,113 +3529,9 @@ final class AppState {
         statusMessage = "已打开会议纪要 HTML 预览。"
     }
 
-    func generateSelectedMeetingAnalysis() {
-        guard let meeting = selectedMeeting,
-              let originalMinutes = selectedMeetingMinutesArtifact else {
-            statusMessage = "请先生成会议纪要。"
-            return
-        }
-        let meetingID = meeting.id
-        let segments = selectedSegments
-        guard !segments.isEmpty else {
-            statusMessage = "当前会议没有转写内容，无法生成 AI 分析。"
-            return
-        }
-        guard let source = defaultModelSource(type: .agent) else {
-            statusMessage = "请先在模型配置中新增、启用并测试 Agent 模型。"
-            return
-        }
-        guard canGenerateSelectedMeetingAnalysis,
-              generatingMeetingAnalysisIDs.insert(meetingID).inserted else { return }
 
-        let activePeople = people.filter(\.isActive)
-        let activeTerminology = terminologyEntries.filter(\.isActive)
-        let runtime = meetingAnalysisRuntimeConfiguration(meeting: meeting)
-        statusMessage = "正在生成 AI 分析会议纪要，并联动人员库、知识库、常用词和网络工具。"
 
-        let task = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                self.generatingMeetingAnalysisIDs.remove(meetingID)
-                self.meetingAnalysisTasks.removeValue(forKey: meetingID)
-                try? FileManager.default.removeItem(at: runtime.sessionDirectoryURL)
-                try? FileManager.default.removeItem(at: runtime.workingDirectoryURL)
-            }
-            do {
-                let knowledgeContext = await self.retrieveMeetingAnalysisKnowledgeContext(
-                    meeting: meeting,
-                    originalMinutes: originalMinutes
-                )
-                let artifact = try await self.meetingAnalysisGenerator.generate(
-                    meeting: meeting,
-                    segments: segments,
-                    originalMinutes: originalMinutes,
-                    people: activePeople,
-                    terminology: activeTerminology,
-                    knowledgeContext: knowledgeContext,
-                    source: source,
-                    runtime: runtime,
-                    prompt: self.meetingAnalysisPrompt
-                )
-                self.meetingAnalysisArtifacts[meetingID] = artifact
-                self.syncWorkItems(for: meetingID)
-                self.statusMessage = "AI 分析会议纪要已生成，任务分工已按人员职责整理。"
-            } catch is CancellationError {
-                self.statusMessage = "AI 分析会议纪要生成已取消。"
-            } catch {
-                self.statusMessage = "AI 分析会议纪要生成失败：\(error.localizedDescription)"
-            }
-        }
-        meetingAnalysisTasks[meetingID] = task
-    }
 
-    func stopSelectedMeetingAnalysis() {
-        guard let meetingID = selectedMeetingID,
-              generatingMeetingAnalysisIDs.contains(meetingID) else { return }
-        meetingAnalysisTasks[meetingID]?.cancel()
-        statusMessage = "正在停止 AI 分析会议纪要生成。"
-    }
-
-    func previewSelectedMeetingAnalysisHTML() {
-        guard let meetingID = selectedMeetingID,
-              let url = meetingAnalysisGenerator.cachedHTMLURL(meetingID: meetingID) else {
-            statusMessage = "请先生成 AI 分析会议纪要。"
-            return
-        }
-        guard NSWorkspace.shared.open(url) else {
-            statusMessage = "无法打开 AI 分析会议纪要 HTML 预览。"
-            return
-        }
-        statusMessage = "已打开 AI 分析会议纪要 HTML 预览。"
-    }
-
-    func exportSelectedMeetingAnalysis(_ format: MeetingMinutesExportFormat) {
-        guard let artifact = selectedMeetingAnalysisArtifact else {
-            statusMessage = "请先生成 AI 分析会议纪要。"
-            return
-        }
-        let panel = NSSavePanel()
-        panel.title = "导出 AI 分析会议纪要 \(format.displayName)"
-        panel.nameFieldStringValue = MeetingAnalysisGenerator.exportFileName(
-            document: artifact.document,
-            pathExtension: format.pathExtension
-        )
-        panel.allowedContentTypes = [format.contentType]
-        panel.canCreateDirectories = true
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            do {
-                try format.content(from: artifact).write(to: url, atomically: true, encoding: .utf8)
-                Task { @MainActor in
-                    self.statusMessage = "AI 分析会议纪要 \(format.displayName) 已导出：\(url.path)。"
-                }
-            } catch {
-                Task { @MainActor in
-                    self.statusMessage = "AI 分析会议纪要导出失败：\(error.localizedDescription)"
-                }
-            }
-        }
-    }
 
     func exportMeetingAudioFile(url: URL, title: String, meetingTitle: String) {
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -3434,509 +3845,10 @@ final class AppState {
         statusMessage = "会议纪要提示词已保存。"
     }
 
-    func updateMeetingAnalysisPrompt(_ prompt: String) {
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        meetingAnalysisPrompt = trimmed.isEmpty ? PostprocessPrompt.meetingAnalysis : prompt
-        persistAppSetting(AppSettingKey.meetingAnalysisPrompt, value: meetingAnalysisPrompt)
-        statusMessage = "AI 分析提示词已保存。"
-    }
 
     private func defaultModelSource(type: ModelSourceType) -> ModelSource? {
         modelSources.first { $0.type == type && $0.isDefault && $0.enabled }
             ?? modelSources.first { $0.type == type && $0.enabled }
-    }
-
-    func isMeetingAgentResponding(_ meetingID: Meeting.ID) -> Bool {
-        meetingAgentRespondingIDs.contains(meetingID)
-    }
-
-    func refreshMeetingAgentContextUsage(_ meetingID: Meeting.ID) {
-        guard let meeting = meetings.first(where: { $0.id == meetingID }) else { return }
-        meetingAgentContextUsageByMeeting[meetingID] = MeetingAgentContextBuilder.buildContext(
-            meeting: meeting,
-            segments: segmentsByMeeting[meetingID, default: []],
-            minutesMarkdown: meetingMinutesArtifacts[meetingID]?.markdown,
-            people: people.filter(\.isActive),
-            currentUserPersonID: currentUserPersonID,
-            terminology: terminologyEntries.filter(\.isActive),
-            history: meetingAgentMessagesByMeeting[meetingID, default: []],
-            knowledgeContext: "",
-            question: ""
-        ).usage
-    }
-
-    func updateMeetingAgentWorkspace(_ url: URL) {
-        let normalized = url.standardizedFileURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: normalized.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            statusMessage = "Agent 工作目录不可用。"
-            return
-        }
-        meetingAgentWorkspacePath = normalized.path
-        persistAppSetting(AppSettingKey.meetingAgentWorkspacePath, value: normalized.path)
-        statusMessage = "Agent 工作目录已切换：\(normalized.path)"
-    }
-
-    func sendMeetingAgentQuestion(
-        meetingID: Meeting.ID,
-        question: String,
-        usesKnowledgeBase: Bool
-    ) {
-        let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty,
-              !meetingAgentRespondingIDs.contains(meetingID),
-              let meeting = meetings.first(where: { $0.id == meetingID }),
-              let source = defaultModelSource(type: .agent),
-              let store else {
-            return
-        }
-
-        let history = meetingAgentMessagesByMeeting[meetingID, default: []]
-        let segments = segmentsByMeeting[meetingID, default: []]
-        let minutesMarkdown = meetingMinutesArtifacts[meetingID]?.markdown
-        let activePeople = people.filter(\.isActive)
-        let activeTerminology = terminologyEntries.filter(\.isActive)
-        let now = Date()
-        let userMessage = MeetingAgentChatMessage(
-            meetingID: meetingID,
-            role: .user,
-            content: question,
-            createdAt: now
-        )
-        let initialActivity = MeetingAgentContextBuilder.initialActivity(
-            segmentCount: segments.count,
-            hasMinutes: minutesMarkdown != nil,
-            peopleCount: activePeople.count,
-            terminologyCount: activeTerminology.count
-        )
-        let assistantMessage = MeetingAgentChatMessage(
-            meetingID: meetingID,
-            role: .assistant,
-            content: "",
-            activity: initialActivity,
-            timeline: [MeetingAgentTurnSegment(kind: .process, activity: initialActivity)],
-            status: .streaming,
-            createdAt: now.addingTimeInterval(0.001)
-        )
-
-        do {
-            try store.upsertMeetingAgentChatMessage(userMessage)
-            try store.upsertMeetingAgentChatMessage(assistantMessage)
-        } catch {
-            statusMessage = "Agent 会话保存失败：\(error.localizedDescription)"
-            return
-        }
-        meetingAgentMessagesByMeeting[meetingID, default: []].append(contentsOf: [userMessage, assistantMessage])
-        meetingAgentRespondingIDs.insert(meetingID)
-        meetingAgentContextNotices[meetingID] = "正在装载会议上下文。"
-
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.runMeetingAgentResponse(
-                meeting: meeting,
-                source: source,
-                question: question,
-                history: history,
-                segments: segments,
-                minutesMarkdown: minutesMarkdown,
-                people: activePeople,
-                terminology: activeTerminology,
-                assistantMessageID: assistantMessage.id,
-                usesKnowledgeBase: usesKnowledgeBase
-            )
-        }
-        meetingAgentResponseTasks[meetingID] = task
-    }
-
-    func stopMeetingAgentResponse(_ meetingID: Meeting.ID) {
-        if let messageID = meetingAgentMessagesByMeeting[meetingID]?
-            .last(where: { $0.role == .assistant && $0.status == .streaming })?
-            .id {
-            updateMeetingAgentMessage(meetingID: meetingID, messageID: messageID) {
-                $0.appendAgentActivity("已停止生成")
-                if $0.content.isEmpty {
-                    $0.content = "已停止。"
-                    $0.timeline.append(MeetingAgentTurnSegment(kind: .final, content: $0.content))
-                }
-                $0.status = .cancelled
-            }
-            persistMeetingAgentMessage(meetingID: meetingID, messageID: messageID)
-        }
-        meetingAgentResponseTasks[meetingID]?.cancel()
-    }
-
-    private func runMeetingAgentResponse(
-        meeting: Meeting,
-        source: ModelSource,
-        question: String,
-        history: [MeetingAgentChatMessage],
-        segments: [TranscriptSegment],
-        minutesMarkdown: String?,
-        people: [VoiceprintPerson],
-        terminology: [TerminologyEntry],
-        assistantMessageID: MeetingAgentChatMessage.ID,
-        usesKnowledgeBase: Bool
-    ) async {
-        let meetingID = meeting.id
-        let deltaClock = ContinuousClock()
-        var lastDeltaFlush = deltaClock.now
-        var pendingReasoning = ""
-        var pendingText = ""
-        func flushPendingDeltas() {
-            guard !pendingReasoning.isEmpty || !pendingText.isEmpty else { return }
-            let reasoning = pendingReasoning
-            let text = pendingText
-            pendingReasoning = ""
-            pendingText = ""
-            lastDeltaFlush = deltaClock.now
-            updateMeetingAgentMessage(meetingID: meetingID, messageID: assistantMessageID) {
-                if !reasoning.isEmpty { $0.appendAgentReasoning(reasoning) }
-                if !text.isEmpty { $0.appendAgentText(text) }
-            }
-        }
-        func flushDeltasWhenNeeded() {
-            if lastDeltaFlush.duration(to: deltaClock.now) >= .milliseconds(50) {
-                flushPendingDeltas()
-            }
-        }
-        defer {
-            meetingAgentRespondingIDs.remove(meetingID)
-            meetingAgentResponseTasks.removeValue(forKey: meetingID)
-        }
-        do {
-            let knowledgeContext = await retrieveMeetingAgentKnowledgeContext(
-                meetingID: meetingID,
-                question: question,
-                usesKnowledgeBase: usesKnowledgeBase,
-                assistantMessageID: assistantMessageID
-            )
-            try Task.checkCancellation()
-            let runtime = meetingAgentRuntimeConfiguration(meeting: meeting)
-            let context: MeetingAgentBuiltContext
-            if runtime.hasPersistedSession {
-                context = MeetingAgentContextBuilder.buildContinuationContext(
-                    meeting: meeting,
-                    people: people,
-                    currentUserPersonID: currentUserPersonID,
-                    knowledgeContext: knowledgeContext,
-                    question: question
-                )
-                appendMeetingAgentActivity(
-                    meetingID: meetingID,
-                    messageID: assistantMessageID,
-                    text: "继续 Pi 会话：仅发送本轮增量上下文"
-                )
-            } else {
-                context = MeetingAgentContextBuilder.buildContext(
-                    meeting: meeting,
-                    segments: segments,
-                    minutesMarkdown: minutesMarkdown,
-                    people: people,
-                    currentUserPersonID: currentUserPersonID,
-                    terminology: terminology,
-                    history: history,
-                    knowledgeContext: knowledgeContext,
-                    question: question
-                )
-            }
-            meetingAgentContextUsageByMeeting[meetingID] = context.usage
-            appendMeetingAgentActivity(
-                meetingID: meetingID,
-                messageID: assistantMessageID,
-                text: context.usage.activityDescription
-            )
-            let prompt = context.prompt + """
-
-            【Agent 运行环境】
-            当前工作目录：\(runtime.workingDirectoryURL.path)
-            你可以使用文件、命令、插件、skill 和 Web Search 工具完成任务。文件修改必须围绕用户请求；使用 web_search 时传 workflow: \"none\"，避免 RPC 嵌入模式进入交互式筛选页。
-            """
-            let client = PiAgentRPCClient()
-            for try await event in client.stream(source: source, prompt: prompt, runtime: runtime) {
-                try Task.checkCancellation()
-                switch event {
-                case .promptAccepted:
-                    flushPendingDeltas()
-                    appendMeetingAgentActivity(
-                        meetingID: meetingID,
-                        messageID: assistantMessageID,
-                        text: "Pi Agent 已接收请求"
-                    )
-                case .thinkingDelta(let delta):
-                    pendingReasoning += delta
-                    flushDeltasWhenNeeded()
-                case .textDelta(let delta):
-                    pendingText += delta
-                    flushDeltasWhenNeeded()
-                case .toolExecutionStarted(let name):
-                    flushPendingDeltas()
-                    appendMeetingAgentActivity(
-                        meetingID: meetingID,
-                        messageID: assistantMessageID,
-                        text: "开始调用：\(name)"
-                    )
-                case .toolExecutionEnded(let name, let isError):
-                    flushPendingDeltas()
-                    appendMeetingAgentActivity(
-                        meetingID: meetingID,
-                        messageID: assistantMessageID,
-                        text: "\(isError ? "调用失败" : "调用完成")：\(name)"
-                    )
-                case .compactionStarted:
-                    flushPendingDeltas()
-                    appendMeetingAgentActivity(
-                        meetingID: meetingID,
-                        messageID: assistantMessageID,
-                        text: "正在自动压缩上下文"
-                    )
-                case .compactionEnded(_, let tokensBefore, let estimatedTokensAfter):
-                    flushPendingDeltas()
-                    let before = tokensBefore.map { $0.formatted() } ?? "未知"
-                    let after = estimatedTokensAfter.map { $0.formatted() } ?? "待下轮统计"
-                    appendMeetingAgentActivity(
-                        meetingID: meetingID,
-                        messageID: assistantMessageID,
-                        text: "上下文压缩完成：\(before) → \(after) tokens"
-                    )
-                case .extensionInteractionCancelled(let title):
-                    flushPendingDeltas()
-                    appendMeetingAgentActivity(
-                        meetingID: meetingID,
-                        messageID: assistantMessageID,
-                        text: "已取消插件交互问询：\(title)"
-                    )
-                case .sessionStats(let stats):
-                    flushPendingDeltas()
-                    meetingAgentSessionStatsByMeeting[meetingID] = stats
-                    updateMeetingAgentMessage(meetingID: meetingID, messageID: assistantMessageID) {
-                        $0.appendRootActivity(Self.meetingAgentSessionStatsDescription(stats))
-                    }
-                case .completed(let content):
-                    flushPendingDeltas()
-                    updateMeetingAgentMessage(meetingID: meetingID, messageID: assistantMessageID) {
-                        $0.completeAgentTurn(finalText: content.isEmpty ? $0.content : content)
-                    }
-                }
-            }
-            flushPendingDeltas()
-            try Task.checkCancellation()
-        } catch is CancellationError {
-            flushPendingDeltas()
-            updateMeetingAgentMessage(meetingID: meetingID, messageID: assistantMessageID) {
-                if $0.status != .cancelled {
-                    $0.appendAgentActivity("已停止生成")
-                    if $0.content.isEmpty {
-                        $0.content = "已停止。"
-                        $0.timeline.append(MeetingAgentTurnSegment(kind: .final, content: $0.content))
-                    }
-                    $0.status = .cancelled
-                }
-            }
-        } catch {
-            flushPendingDeltas()
-            updateMeetingAgentMessage(meetingID: meetingID, messageID: assistantMessageID) {
-                $0.appendAgentActivity("请求失败")
-                $0.content = "请求失败：\(error.localizedDescription)"
-                $0.timeline.append(MeetingAgentTurnSegment(kind: .final, content: $0.content))
-                $0.status = .failed
-            }
-        }
-        persistMeetingAgentMessage(meetingID: meetingID, messageID: assistantMessageID)
-    }
-
-    private func retrieveMeetingAgentKnowledgeContext(
-        meetingID: Meeting.ID,
-        question: String,
-        usesKnowledgeBase: Bool,
-        assistantMessageID: MeetingAgentChatMessage.ID
-    ) async -> String {
-        let configuration = knowledgeBaseConfiguration
-        guard usesKnowledgeBase,
-              configuration.enabled,
-              !configuration.selectedKnowledgeBases.isEmpty else {
-            meetingAgentContextNotices[meetingID] = "已载入本地上下文；本次未检索 Dify。"
-            appendMeetingAgentActivity(
-                meetingID: meetingID,
-                messageID: assistantMessageID,
-                text: "Dify 知识库：未检索"
-            )
-            return ""
-        }
-
-        let client = DifyKnowledgeBaseClient(
-            configuration: configuration,
-            transport: URLSessionDifyHTTPTransport()
-        )
-        let query = String(question.prefix(DifyKnowledgeBaseClient<URLSessionDifyHTTPTransport>.maximumQueryLength))
-        var sections: [String] = []
-        var failures: [String] = []
-        for knowledgeBase in configuration.selectedKnowledgeBases {
-            do {
-                let result = try await client.retrieve(query: query, from: knowledgeBase.id)
-                let records = result.records.prefix(5).map { record in
-                    let documentName = record.segment.document?.name ?? "未命名文档"
-                    return "[\(knowledgeBase.name) / \(documentName)]\n\(record.segment.content)"
-                }
-                if !records.isEmpty {
-                    sections.append(records.joined(separator: "\n\n"))
-                }
-                appendMeetingAgentActivity(
-                    meetingID: meetingID,
-                    messageID: assistantMessageID,
-                    text: "已检索 \(knowledgeBase.name)：\(records.count) 条"
-                )
-            } catch {
-                failures.append(knowledgeBase.name)
-                appendMeetingAgentActivity(
-                    meetingID: meetingID,
-                    messageID: assistantMessageID,
-                    text: "检索失败：\(knowledgeBase.name)"
-                )
-            }
-        }
-        if failures.isEmpty {
-            meetingAgentContextNotices[meetingID] = "已载入本地上下文，并联动 \(configuration.selectedKnowledgeBases.count) 个 Dify 知识库。"
-        } else {
-            meetingAgentContextNotices[meetingID] = "本地上下文已载入；部分 Dify 检索失败：\(failures.joined(separator: "、"))。"
-        }
-        return String(sections.joined(separator: "\n\n---\n\n").prefix(40_000))
-    }
-
-    private func retrieveMeetingAnalysisKnowledgeContext(
-        meeting: Meeting,
-        originalMinutes: MeetingMinutesArtifact
-    ) async -> String {
-        let configuration = knowledgeBaseConfiguration
-        guard configuration.enabled, !configuration.selectedKnowledgeBases.isEmpty else {
-            return ""
-        }
-        let client = DifyKnowledgeBaseClient(
-            configuration: configuration,
-            transport: URLSessionDifyHTTPTransport()
-        )
-        let rawQuery = "\(meeting.title)\n\(originalMinutes.document.summary)"
-        let query = String(rawQuery.prefix(
-            DifyKnowledgeBaseClient<URLSessionDifyHTTPTransport>.maximumQueryLength
-        ))
-        var sections: [String] = []
-        for knowledgeBase in configuration.selectedKnowledgeBases {
-            guard let result = try? await client.retrieve(query: query, from: knowledgeBase.id) else {
-                continue
-            }
-            let records = result.records.prefix(5).map { record in
-                let documentName = record.segment.document?.name ?? "未命名文档"
-                return "[\(knowledgeBase.name) / \(documentName)]\n\(record.segment.content)"
-            }
-            if !records.isEmpty {
-                sections.append(records.joined(separator: "\n\n"))
-            }
-        }
-        return String(sections.joined(separator: "\n\n---\n\n").prefix(40_000))
-    }
-
-    private func appendMeetingAgentActivity(
-        meetingID: Meeting.ID,
-        messageID: MeetingAgentChatMessage.ID,
-        text: String
-    ) {
-        updateMeetingAgentMessage(meetingID: meetingID, messageID: messageID) { message in
-            message.appendAgentActivity(text)
-        }
-    }
-
-    private func updateMeetingAgentMessage(
-        meetingID: Meeting.ID,
-        messageID: MeetingAgentChatMessage.ID,
-        update: (inout MeetingAgentChatMessage) -> Void
-    ) {
-        guard var messages = meetingAgentMessagesByMeeting[meetingID],
-              let index = messages.firstIndex(where: { $0.id == messageID }) else {
-            return
-        }
-        update(&messages[index])
-        messages[index].updatedAt = Date()
-        meetingAgentMessagesByMeeting[meetingID] = messages
-    }
-
-    private func persistMeetingAgentMessage(
-        meetingID: Meeting.ID,
-        messageID: MeetingAgentChatMessage.ID
-    ) {
-        guard let message = meetingAgentMessagesByMeeting[meetingID]?.first(where: { $0.id == messageID }) else {
-            return
-        }
-        do {
-            try store?.upsertMeetingAgentChatMessage(message)
-        } catch {
-            statusMessage = "Agent 会话保存失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func recoverInterruptedMeetingAgentMessages() {
-        for meetingID in Array(meetingAgentMessagesByMeeting.keys) {
-            guard var messages = meetingAgentMessagesByMeeting[meetingID] else { continue }
-            var changedMessages: [MeetingAgentChatMessage] = []
-            for index in messages.indices where messages[index].status == .streaming {
-                messages[index].status = .cancelled
-                messages[index].appendAgentActivity("应用退出，回答已中断")
-                if messages[index].content.isEmpty {
-                    messages[index].content = "上次回答因应用退出而中断，请重新发送。"
-                    messages[index].timeline.append(MeetingAgentTurnSegment(
-                        kind: .final,
-                        content: messages[index].content
-                    ))
-                }
-                messages[index].updatedAt = Date()
-                changedMessages.append(messages[index])
-            }
-            meetingAgentMessagesByMeeting[meetingID] = messages
-            for message in changedMessages {
-                try? store?.upsertMeetingAgentChatMessage(message)
-            }
-        }
-    }
-
-    private func meetingAgentRuntimeConfiguration(meeting: Meeting) -> PiAgentRuntimeConfiguration {
-        let resources = PiAgentResourceResolver().resolve()
-        return PiAgentRuntimeConfiguration(
-            workingDirectoryURL: URL(fileURLWithPath: meetingAgentWorkspacePath, isDirectory: true),
-            sessionDirectoryURL: Self.meetingAgentSessionRootURL
-                .appendingPathComponent(meeting.id, isDirectory: true),
-            extensionURLs: resources.extensions,
-            skillURLs: resources.skills,
-            sessionName: meeting.title
-        )
-    }
-
-    private func meetingAnalysisRuntimeConfiguration(meeting: Meeting) -> PiAgentRuntimeConfiguration {
-        let resources = PiAgentResourceResolver().resolve()
-        let runID = UUID().uuidString
-        let workingDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tinglan-analysis-\(runID)", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: workingDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        return PiAgentRuntimeConfiguration(
-            workingDirectoryURL: workingDirectory,
-            sessionDirectoryURL: Self.meetingAgentSessionRootURL
-                .appendingPathComponent("Analysis", isDirectory: true)
-                .appendingPathComponent(meeting.id, isDirectory: true)
-                .appendingPathComponent(runID, isDirectory: true),
-            extensionURLs: resources.extensions,
-            skillURLs: resources.skills,
-            sessionName: "\(meeting.title) AI 分析"
-        )
-    }
-
-    private static func meetingAgentSessionStatsDescription(_ stats: PiAgentSessionStats) -> String {
-        if let tokens = stats.contextTokens, let window = stats.contextWindow {
-            let percent = stats.contextPercent.map { Int($0.rounded()) } ?? 0
-            return "Pi 上下文：\(tokens.formatted()) / \(window.formatted()) tokens（\(percent)%）；工具 \(stats.toolCalls) 次"
-        }
-        return "Pi 累计 tokens：\(stats.totalTokens.formatted())；工具 \(stats.toolCalls) 次"
     }
 
     private func retranscribeMeetingFromRecording(
@@ -4343,6 +4255,7 @@ final class AppState {
     }
 
     private func transcribeRecordingChunk(_ chunk: AudioChunk, using source: ModelSource) async throws -> ASRSegment {
+        if let transcribe = recordingDependencies.transcribe { return try await transcribe(chunk, source) }
         if source.baseURL.hasPrefix("mock://") {
             return try await MockASRClient(text: "录音重新转写片段").transcribe(chunk: chunk)
         }
@@ -4738,6 +4651,7 @@ final class AppState {
     }
 
     private func makeCaptureSession(for source: CaptureSource) -> AudioCaptureSession {
+        if let makeCapture = recordingDependencies.makeCapture { return makeCapture(source) }
         let microphoneDeviceID = selectedMicrophoneDeviceID.isEmpty ? nil : selectedMicrophoneDeviceID
         switch Self.normalizedCaptureSource(source) {
         case .microphone:
@@ -4767,24 +4681,32 @@ final class AppState {
         }
     }
 
-    private func makeAudioCaptureCallbacks() -> AudioCaptureCallbacks {
+    private func makeAudioCaptureCallbacks(captureID: UUID) -> AudioCaptureCallbacks {
         let callbackBuffer = captureCallbackBuffer
         return AudioCaptureCallbacks(
             onChunk: { [weak self] chunk in
                 callbackBuffer.append(.mixed(chunk))
                 Task { @MainActor in
-                    self?.drainCaptureCallbackBuffer()
+                    guard let self, self.activeCaptureID == captureID else {
+                        callbackBuffer.reset()
+                        return
+                    }
+                    self.drainCaptureCallbackBuffer()
                 }
             },
             onTrackChunk: { [weak self] track, chunk in
                 callbackBuffer.append(.track(track, chunk))
                 Task { @MainActor in
-                    self?.drainCaptureCallbackBuffer()
+                    guard let self, self.activeCaptureID == captureID else {
+                        callbackBuffer.reset()
+                        return
+                    }
+                    self.drainCaptureCallbackBuffer()
                 }
             },
             onLevel: { [weak self] level in
                 Task { @MainActor in
-                    guard let self else {
+                    guard let self, self.activeCaptureID == captureID else {
                         return
                     }
                     guard level.isFinite else {
@@ -4796,7 +4718,7 @@ final class AppState {
             },
             onError: { [weak self] error in
                 Task { @MainActor in
-                    guard let self else {
+                    guard let self, self.activeCaptureID == captureID else {
                         return
                     }
                     self.statusMessage = "采集错误：\(self.errorDescription(from: error))"
@@ -4817,6 +4739,7 @@ final class AppState {
     }
 
     private func warmUpRealtimeModels() async throws {
+        if let warmUp = recordingDependencies.warmUp { try await warmUp(); return }
         let asrSource: ModelSource
         do {
             asrSource = try RealtimeASRWarmupPreflight.validate(asr: defaultModelSource(type: .asr))
@@ -4897,6 +4820,12 @@ final class AppState {
         meetingAudioWriters = nil
     }
 
+    private func waitForPendingTranscriptionWrites(meetingID: Meeting.ID) async {
+        while pendingTranscriptionWriteCounts[meetingID, default: 0] > 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     private func waitForPendingLiveTranscription(meetingID: Meeting.ID) async {
         while pendingTranscriptionWriteCounts[meetingID, default: 0] > 0
             || pendingTranscriptionWorkers[meetingID] != nil {
@@ -4912,6 +4841,7 @@ final class AppState {
 
     private func finishRecoveredTranscriptionIfNeeded(meetingID: Meeting.ID) async {
         guard activeRecordingMeetingID != meetingID,
+              recordingFinalizationTasks[meetingID] == nil,
               pendingTranscriptionWriteCounts[meetingID, default: 0] == 0,
               let pendingTranscriptionQueue,
               await pendingTranscriptionQueue.isDrained(meetingID: meetingID),
@@ -4944,6 +4874,9 @@ final class AppState {
 
     private func resumeBackgroundProcessingIfNeeded() async {
         await suspendPendingTranscriptionsAfterRestart()
+        let audioImportMeetingIDs = Set(audioImportJobsByMeeting.values
+            .filter { $0.stage != .failed && $0.stage != .completed }
+            .map(\.meetingID))
         let pendingMeetingIDs: Set<Meeting.ID>
         if let pendingTranscriptionQueue {
             pendingMeetingIDs = Set(await pendingTranscriptionQueue.pendingRecords().map(\.meetingID))
@@ -4952,7 +4885,7 @@ final class AppState {
         }
         let activeProcessingMeetingIDs = Set(
             meetings.lazy.filter { $0.status == .processing }.map(\.id)
-        )
+        ).union(audioImportMeetingIDs)
         let staleRecoveryMeetingIDs = pendingPostprocessRecoveryMeetingIDs.subtracting(
             activeProcessingMeetingIDs.union(pendingMeetingIDs)
         )
@@ -4965,6 +4898,7 @@ final class AppState {
                     && meeting.status == .processing
                     && meeting.endedAt != nil
                     && !pendingMeetingIDs.contains(meeting.id)
+                    && !audioImportMeetingIDs.contains(meeting.id)
             }
             .map(\.id)
         for meetingID in recoverableMeetingIDs {
@@ -4977,6 +4911,7 @@ final class AppState {
                     && meeting.endedAt != nil
                     && !pendingMeetingIDs.contains(meeting.id)
                     && !self.pendingPostprocessRecoveryMeetingIDs.contains(meeting.id)
+                    && !audioImportMeetingIDs.contains(meeting.id)
             }
             .map(\.id)
         for meetingID in interruptedUnknownProcessingIDs {
@@ -5024,30 +4959,11 @@ final class AppState {
             .appendingPathComponent("PendingASR", isDirectory: true)
     }
 
-    private static var defaultMeetingAgentWorkspaceURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents", isDirectory: true)
-    }
 
-    private static var meetingAgentSessionRootURL: URL {
-        ApplicationDataDirectory.rootURL
-            .appendingPathComponent("PiSessions", isDirectory: true)
-    }
 
-    private static func normalizedMeetingAgentWorkspacePath(_ value: String?) -> String {
-        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
-            return defaultMeetingAgentWorkspaceURL.path
-        }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: value, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return defaultMeetingAgentWorkspaceURL.path
-        }
-        return URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL.path
-    }
 
     private func meetingAudioDirectoryURL(meetingID: Meeting.ID) -> URL {
-        ApplicationDataDirectory.rootURL
+        (recordingDependencies.audioRootURL ?? ApplicationDataDirectory.rootURL)
             .appendingPathComponent("Meetings", isDirectory: true)
             .appendingPathComponent(meetingID, isDirectory: true)
     }
@@ -5134,7 +5050,7 @@ final class AppState {
     }
 
     func waitForPostprocessing(meetingID: Meeting.ID) async {
-        while postprocessingTasks[meetingID] != nil {
+        while postprocessingTasks[meetingID] != nil || recordingFinalizationTasks[meetingID] != nil {
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -5145,7 +5061,9 @@ final class AppState {
         source: ModelSource,
         prompt: String,
         additionalPrompt: String = "",
-        notes: [MeetingNoteContent] = []
+        notes: [MeetingNoteContent] = [],
+        preserveManualActions: Bool = true,
+        replaceManualContent: Bool = false
     ) async throws -> MeetingMinutesArtifact {
         var lastErrorDescription = "未知错误"
 
@@ -5158,8 +5076,12 @@ final class AppState {
                     vocabulary: meetingMinutesVocabulary,
                     prompt: prompt,
                     additionalPrompt: additionalPrompt,
-                    notes: notes
+                    notes: notes,
+                    preserveManualActions: preserveManualActions,
+                    replaceManualContent: replaceManualContent
                 )
+            } catch let error as MeetingMinutesEditError {
+                throw error
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -5254,7 +5176,7 @@ final class AppState {
         }
         guard let source = defaultModelSource(type: .agent),
               source.baseURL.hasPrefix("mock://") || !source.baseURL.contains("example.com") else {
-            let reason = "未配置可用 Agent 模型"
+            let reason = "未配置可用纪要模型"
             appendDebugLog(
                 category: "纪要",
                 message: "自动纪要生成失败：阶段=模型配置；失败原因=\(reason)。",
@@ -5263,7 +5185,7 @@ final class AppState {
             if meeting.captureSource == .imported {
                 updateMeeting(id: meetingID) {
                     $0.status = .failed
-                    $0.minutesGenerationError = "未配置可用 Agent 模型。"
+                    $0.minutesGenerationError = "未配置可用纪要模型。"
                 }
             } else {
                 updateMeeting(id: meetingID) {
@@ -5273,8 +5195,8 @@ final class AppState {
             }
             if selectedMeetingID == meetingID {
                 statusMessage = meeting.captureSource == .imported
-                    ? "标准会议纪要生成失败：未配置可用 Agent 模型。"
-                    : "未配置可用 Agent 模型，已保留原始转写，可稍后手动生成会议纪要。"
+                    ? "标准会议纪要生成失败：未配置可用纪要模型。"
+                    : "未配置可用纪要模型，已保留原始转写，可稍后手动生成会议纪要。"
                 refreshExportPreview()
             }
             return meeting.captureSource != .imported
@@ -5298,7 +5220,7 @@ final class AppState {
                 return false
             }
             meetingMinutesArtifacts[meetingID] = artifact
-            matchFollowUps(meetingID: meetingID)
+            // 外部系统交接不属于会议整理流程。
             persistMeetingNoteVisionResults(artifact.noteVisionResults)
             persistMeetingNoteVisionFailures(artifact.noteVisionFailures)
             updateMeeting(id: meetingID) {
@@ -5319,13 +5241,13 @@ final class AppState {
             if selectedMeetingID == meetingID {
                 refreshExportPreview()
                 if let titleUpdateError {
-                    statusMessage = "会议纪要已生成，但标题更新失败：\(titleUpdateError.localizedDescription)。"
+                    setMinutesCompletionMessage("会议纪要已生成，但标题更新失败：\(titleUpdateError.localizedDescription)。", meetingID: meetingID)
                 } else {
                     let titleMessage = generatedTitle.map { "，标题已更新为“\($0)”" } ?? ""
                     let imageMessage = artifact.noteVisionFailures.isEmpty
                         ? ""
                         : "；\(artifact.noteVisionFailures.count) 张图片识别失败，已保留原因且未影响纪要生成"
-                    statusMessage = "会议纪要已生成\(titleMessage)\(imageMessage)，可导出 MD 或 HTML。"
+                    setMinutesCompletionMessage("会议纪要已生成\(titleMessage)\(imageMessage)，可导出 MD 或 HTML。", meetingID: meetingID)
                 }
             }
         } catch is CancellationError {
@@ -5846,8 +5768,7 @@ final class AppState {
 
         for index in meetings.indices {
             let meeting = meetings[index]
-            guard meeting.endedAt == nil,
-                  meeting.status == .recording || meeting.status == .paused,
+            guard (meeting.status == .recording && meeting.endedAt == nil) || meeting.status == .paused,
                   let startedAt = meeting.startedAt else {
                 continue
             }
@@ -6465,7 +6386,7 @@ extension ModelSourceType {
         case .meetingMinutes:
             return "会议纪要"
         case .agent:
-            return "Agent"
+            return "会议纪要"
         }
     }
 }
@@ -6502,12 +6423,7 @@ enum MeetingMinutesExportFormat {
         }
     }
 
-    func content(from artifact: MeetingAnalysisArtifact) -> String {
-        switch self {
-        case .markdown: artifact.markdown
-        case .html: artifact.html
-        }
-    }
+
 }
 
 private struct LiveSpeakerResolution {

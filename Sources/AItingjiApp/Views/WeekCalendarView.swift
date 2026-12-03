@@ -7,10 +7,12 @@ struct WeekCalendarView: View {
     let activeMeetingID: Meeting.ID?
     @Binding var displayedWeekDate: Date
     let onSelectMeeting: (Meeting.ID) -> Void
+    var onOpenWorkItemPool: () -> Void = {}
 
     @State private var editingWorkItem: WorkItem?
     @State private var todayScrollRequest = 0
     @State private var visibleWeekStartDate = Date()
+    @State private var didSaveNewTask = false
 
     var body: some View {
         if activeMeetingID != nil {
@@ -41,6 +43,16 @@ struct WeekCalendarView: View {
         }
 
         return VStack(spacing: 0) {
+            if didSaveNewTask {
+                HStack {
+                    Label("已保存到任务池", systemImage: "checkmark.circle.fill")
+                    Button("打开任务池", action: onOpenWorkItemPool).buttonStyle(.link)
+                    Spacer()
+                    Button { didSaveNewTask = false } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(.regularMaterial)
+            }
             WeekCalendarToolbar(
                 displayedQuarterDate: $displayedWeekDate,
                 quarter: quarter,
@@ -65,10 +77,7 @@ struct WeekCalendarView: View {
                     todayScrollRequest &+= 1
                 },
                 onCreateWorkItem: {
-                    if let id = appState.createManualWorkItem(),
-                       let item = appState.workItems.first(where: { $0.id == id }) {
-                        editingWorkItem = item
-                    }
+                    editingWorkItem = appState.makeManualWorkItemDraft()
                 }
             )
 
@@ -91,6 +100,11 @@ struct WeekCalendarView: View {
                     _ = appState.setWorkItemStatus(item.id, status: status)
                 }
             )
+            .background(AppSurface.content, in: RoundedRectangle(cornerRadius: AppSurface.cornerRadius))
+            .clipShape(RoundedRectangle(cornerRadius: AppSurface.cornerRadius))
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 20)
         }
         .onChange(of: displayedWeekDate) { _, newDate in
             let targetQuarter = MeetingCalendar.quarter(containing: newDate, calendar: calendar)
@@ -99,11 +113,16 @@ struct WeekCalendarView: View {
             }
         }
         .popover(item: $editingWorkItem, arrowEdge: .top) { item in
+            let isNew = !appState.workItems.contains(where: { $0.id == item.id })
             WorkItemEditorView(
                 item: item,
                 people: appState.people,
+                isNew: isNew,
                 onSave: { updated in
-                    appState.updateWorkItem(updated) ? nil : appState.statusMessage
+                    if appState.workItems.contains(where: { $0.id == updated.id }) {
+                        return appState.updateWorkItem(updated) ? nil : appState.statusMessage
+                    }
+                    return appState.saveNewManualWorkItem(updated) == nil ? appState.statusMessage : nil
                 },
                 onDelete: {
                     _ = appState.deleteWorkItem(item.id)
@@ -113,7 +132,8 @@ struct WeekCalendarView: View {
                     editingWorkItem = nil
                     onSelectMeeting(meetingID)
                 },
-                onCancel: { editingWorkItem = nil }
+                onCancel: { editingWorkItem = nil },
+                onDidSave: { if isNew { didSaveNewTask = true } }
             )
         }
     }

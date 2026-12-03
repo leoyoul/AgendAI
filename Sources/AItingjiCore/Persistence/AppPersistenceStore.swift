@@ -109,6 +109,7 @@ public final class AppPersistenceStore: @unchecked Sendable {
     private let meetingFollowUps: MeetingFollowUpRepository
     private let meetingAgentChat: MeetingAgentChatRepository
     private let workItems: WorkItemRepository
+    private let audioImportJobs: AudioImportJobRepository
     private let availabilityLock = NSLock()
     private var currentAvailability: AppPersistenceAvailability = .available
 
@@ -180,6 +181,7 @@ public final class AppPersistenceStore: @unchecked Sendable {
             meetingFollowUps = MeetingFollowUpRepository(database: database)
             meetingAgentChat = MeetingAgentChatRepository(database: database)
             workItems = WorkItemRepository(database: database)
+            audioImportJobs = AudioImportJobRepository(database: database)
             try upgradeBackup.recordCurrentVersion()
         } catch {
             throw Self.initializationError(from: error)
@@ -376,6 +378,22 @@ public final class AppPersistenceStore: @unchecked Sendable {
         )
     }
 
+    public func loadAudioImportJobs() throws -> AudioImportJobLoadResult {
+        try requireAvailable()
+        return try audioImportJobs.loadAll()
+    }
+
+    public func saveAudioImportJob(_ job: AudioImportJob) throws {
+        try requireAvailable()
+        try audioImportJobs.save(job)
+    }
+
+    /// Package level callers can compose meeting, segment, and import checkpoint writes atomically.
+    public func withTransaction<T>(_ body: () throws -> T) throws -> T {
+        try requireAvailable()
+        return try database.transaction(body)
+    }
+
     public func upsertMeeting(_ meeting: Meeting) throws {
         try requireAvailable()
         try meetings.upsert(meeting)
@@ -445,6 +463,11 @@ public final class AppPersistenceStore: @unchecked Sendable {
     public func deleteSegment(id: TranscriptSegment.ID) throws {
         try requireAvailable()
         try segments.delete(id: id)
+    }
+
+    public func deleteAudioImportSegments(meetingID: Meeting.ID) throws {
+        try requireAvailable()
+        try segments.deleteAudioImportSegments(meetingID: meetingID)
     }
 
     public func loadMeetingNotes(
@@ -599,6 +622,18 @@ public final class AppPersistenceStore: @unchecked Sendable {
         try settings.set(key, value: value)
     }
 
+    public func setAppSettings(_ values: [String: String]) throws {
+        try requireAvailable()
+        try database.transaction {
+            for (key, value) in values { try settings.set(key, value: value) }
+        }
+    }
+
+    public func getAppSetting(_ key: String) throws -> String? {
+        try requireAvailable()
+        return try settings.get(key)
+    }
+
     public func createMeetingAgentJob(_ job: MeetingAgentJob) throws {
         try requireAvailable()
         try meetingAgentJobs.create(job)
@@ -687,6 +722,16 @@ public final class AppPersistenceStore: @unchecked Sendable {
         return try workItems.loadWorkItemOrigins(workItemID: workItemID)
     }
 
+    public func loadAllWorkItemOrigins() throws -> [WorkItemOrigin] {
+        try requireAvailable()
+        return try workItems.loadAllWorkItemOrigins()
+    }
+
+    public func reconcileMinutesWorkItems(meetingID: Meeting.ID, activeSourceKeys: Set<String>) throws {
+        try requireAvailable()
+        try workItems.reconcileMinutesWorkItems(meetingID: meetingID, activeSourceKeys: activeSourceKeys)
+    }
+
     public func createWorkItem(_ item: WorkItem) throws {
         try requireAvailable()
         try workItems.create(item)
@@ -716,6 +761,22 @@ public final class AppPersistenceStore: @unchecked Sendable {
     public func mergeGeneratedWorkItems(_ candidates: [WorkItemImportCandidate]) throws -> [WorkItem] {
         try requireAvailable()
         return try workItems.mergeGeneratedWorkItems(candidates)
+    }
+
+    @discardableResult
+    public func synchronizeMinutesWorkItem(
+        _ candidate: WorkItemImportCandidate,
+        previousSourceKey: String,
+        statusChanged: Bool,
+        beforeCommit: () throws -> Void = {}
+    ) throws -> WorkItem {
+        try requireAvailable()
+        return try workItems.synchronizeMinutesWorkItem(
+            candidate,
+            previousSourceKey: previousSourceKey,
+            statusChanged: statusChanged,
+            beforeCommit: beforeCommit
+        )
     }
 
     @discardableResult
