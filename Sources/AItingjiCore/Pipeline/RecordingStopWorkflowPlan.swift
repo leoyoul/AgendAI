@@ -17,8 +17,8 @@ public struct RecordingStopWorkflowPlan: Equatable, Sendable {
 
     public static let automatic = RecordingStopWorkflowPlan(
         steps: [
-            .drainPendingRealtimeTranscription,
             .finishAudioCapture,
+            .retranscribeFullRecording,
             .generateMeetingMinutes,
             .updateMeetingTitle
         ]

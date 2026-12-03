@@ -17,6 +17,28 @@ public struct OpenAICompatibleASRClient<Uploader: HTTPDataUploading>: ASRClient 
     }
 
     public func transcribe(chunk: AudioChunk) async throws -> ASRSegment {
+        let wavData = WAVEncoder.encode(chunk: chunk)
+        let decoded = try await uploadWAVData(wavData, filename: "chunk-\(chunk.sequence).wav")
+        guard let text = decoded.resolvedText else {
+            throw ASRClientError.missingText
+        }
+        return ASRSegment(startMs: chunk.startMs, endMs: chunk.endMs, text: text)
+    }
+
+    /// 将完整录音 WAV 一次性上传至 OpenAI 兼容转写接口。
+    /// 若接口返回带 `start`/`end` 时间戳的 `segments`，会自动拆分为多个片段；
+    /// 否则回退为覆盖整段录音时长的单段转写文本。
+    public func transcribeAudioFile(at fileURL: URL, durationMs: Int) async throws -> [ASRSegment] {
+        let wavData = try Data(contentsOf: fileURL)
+        let filename = fileURL.lastPathComponent.isEmpty ? "recording.wav" : fileURL.lastPathComponent
+        let decoded = try await uploadWAVData(wavData, filename: filename)
+        guard let segments = decoded.resolvedSegments(fallbackDurationMs: durationMs) else {
+            throw ASRClientError.missingText
+        }
+        return segments
+    }
+
+    private func uploadWAVData(_ wavData: Data, filename: String) async throws -> TranscriptionResponse {
         guard let model = source.selectedModel, !model.isEmpty else {
             throw ASRClientError.missingModel
         }
@@ -25,7 +47,6 @@ public struct OpenAICompatibleASRClient<Uploader: HTTPDataUploading>: ASRClient 
         }
 
         let boundary = "AItingjiBoundary-\(UUID().uuidString)"
-        let wavData = WAVEncoder.encode(chunk: chunk)
         let body = MultipartFormData(boundary: boundary)
             .addingField(name: "model", value: model)
             .addingField(name: "language", value: "zh")
@@ -33,7 +54,7 @@ public struct OpenAICompatibleASRClient<Uploader: HTTPDataUploading>: ASRClient 
             .addingField(name: "response_format", value: "json")
             .addingFile(
                 name: "file",
-                filename: "chunk-\(chunk.sequence).wav",
+                filename: filename,
                 contentType: "audio/wav",
                 data: wavData
             )
@@ -52,11 +73,7 @@ public struct OpenAICompatibleASRClient<Uploader: HTTPDataUploading>: ASRClient 
             throw ASRClientError.invalidResponseStatus(response.statusCode, message)
         }
 
-        let decoded = try JSONDecoder().decode(TranscriptionResponse.self, from: response.data)
-        guard let text = decoded.resolvedText else {
-            throw ASRClientError.missingText
-        }
-        return ASRSegment(startMs: chunk.startMs, endMs: chunk.endMs, text: text)
+        return try JSONDecoder().decode(TranscriptionResponse.self, from: response.data)
     }
 }
 
@@ -78,6 +95,64 @@ private struct TranscriptionResponse: Decodable {
         return joinedSegmentText
     }
 
+    func resolvedSegments(fallbackDurationMs: Int) -> [ASRSegment]? {
+        let clampedFallbackEndMs = max(0, fallbackDurationMs)
+
+        if let rawSegments = segments {
+            let nonEmptySegments = rawSegments.compactMap { segment -> (text: String, start: Double?, end: Double?)? in
+                guard let trimmed = segment.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty else {
+                    return nil
+                }
+                let validStart = segment.start.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+                let validEnd = segment.end.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+                return (trimmed, validStart, validEnd)
+            }
+
+            let hasUsableTimestamps = nonEmptySegments.contains { $0.start != nil || $0.end != nil }
+            if hasUsableTimestamps && !nonEmptySegments.isEmpty {
+                var result: [ASRSegment] = []
+                result.reserveCapacity(nonEmptySegments.count)
+                var previousEndMs = 0
+
+                for (index, item) in nonEmptySegments.enumerated() {
+                    let startMs: Int
+                    if let start = item.start {
+                        startMs = max(0, Int((start * 1_000).rounded()))
+                    } else {
+                        startMs = previousEndMs
+                    }
+
+                    let rawEndMs: Int
+                    if let end = item.end {
+                        rawEndMs = Int((end * 1_000).rounded())
+                    } else if index + 1 < nonEmptySegments.count,
+                              let nextStart = nonEmptySegments[index + 1].start {
+                        rawEndMs = Int((nextStart * 1_000).rounded())
+                    } else {
+                        rawEndMs = clampedFallbackEndMs
+                    }
+
+                    var endMs = max(startMs, rawEndMs)
+                    if nonEmptySegments.count == 1 && startMs == 0 && endMs == 0 && clampedFallbackEndMs > 0 {
+                        endMs = clampedFallbackEndMs
+                    }
+                    previousEndMs = endMs
+                    result.append(ASRSegment(startMs: startMs, endMs: endMs, text: item.text))
+                }
+                return result
+            }
+        }
+
+        guard let text = resolvedText else {
+            return nil
+        }
+        guard !text.isEmpty else {
+            return []
+        }
+        return [ASRSegment(startMs: 0, endMs: clampedFallbackEndMs, text: text)]
+    }
+
     private var joinedSegmentText: String? {
         let parts = segments?
             .compactMap { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -91,6 +166,8 @@ private struct TranscriptionResponse: Decodable {
 
 private struct TranscriptionResponseSegment: Decodable {
     var text: String?
+    var start: Double?
+    var end: Double?
 }
 
 extension ASRClientError: LocalizedError {

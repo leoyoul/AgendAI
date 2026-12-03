@@ -179,30 +179,27 @@ struct RecordingReliabilityTests {
         await state.waitForPostprocessing(meetingID: "first")
     }
 
-    @Test("pause permits resume or stop before ASR completes", arguments: [true, false])
+    @Test("pause does not trigger ASR and permits immediate resume or stop before post-meeting ASR completes", arguments: [true, false])
     func pauseDoesNotWaitForASR(resume: Bool) async throws {
         let fixture = try RecordingFixture()
         defer { fixture.remove() }
         let asr = RecordingGate()
         let capture = ControlledRecordingCapture()
         let state = fixture.state(dependencies: RecordingDependencies(
-            makeCapture: { _ in capture }, warmUp: {},
-            transcribe: { chunk, _ in
+            makeCapture: { _ in capture },
+            transcribeFile: { _, durationMs, _ in
                 await asr.wait()
-                return ASRSegment(startMs: chunk.startMs, endMs: chunk.endMs, text: "保留转写")
+                return [ASRSegment(startMs: 0, endMs: durationMs, text: "保留转写")]
             }
         ))
         state.startRecordingPreview()
         await waitUntil { state.recordingStartupState == .recording }
         capture.emit(Self.chunk)
         state.pauseRecordingPreview()
-        await waitUntil { await asr.isWaiting }
         await waitUntil { !state.isCaptureTransitioning }
-        #expect(!state.isCaptureTransitioning, "pause must only wait for durable enqueue, not ASR")
-        if state.isCaptureTransitioning {
-            await asr.release()
-            await waitUntil { !state.isCaptureTransitioning }
-        } else if resume {
+        #expect(!state.isCaptureTransitioning, "pause must flush audio immediately without waiting for ASR")
+        #expect(await !asr.isWaiting, "ASR must not start during recording or pause")
+        if resume {
             state.resumeRecordingPreview()
             await waitUntil { state.recordingStartupState == .recording }
             #expect(state.recordingStartupState == .recording)
@@ -211,16 +208,18 @@ struct RecordingReliabilityTests {
             #expect(state.recordingStartupState == .idle)
             #expect(state.meetings.first(where: { $0.id == "first" })?.endedAt != nil)
             await waitUntil { !state.isCaptureTransitioning }
-            #expect(!state.isCaptureTransitioning, "capture stop must finish before ASR does")
+            #expect(!state.isCaptureTransitioning, "capture stop must finish before post-meeting ASR does")
             #expect(state.activeRecordingMeetingID == nil)
             let path = try #require(state.meetings.first(where: { $0.id == "first" })?.audioFilePath)
             #expect(try WAVAudioSegmentReader.durationMs(from: URL(fileURLWithPath: path)) == 1_000)
+            await waitUntil { await asr.isWaiting }
         }
-        await asr.release()
         if state.recordingStartupState == .recording || state.recordingStartupState == .paused {
             state.stopRecordingPreview()
+            await waitUntil { !state.isCaptureTransitioning }
+            await waitUntil { await asr.isWaiting }
         }
-        await waitUntil { !state.isCaptureTransitioning }
+        await asr.release()
         await state.waitForPostprocessing(meetingID: "first")
         #expect(state.segmentsByMeeting["first"]?.first?.rawText == "保留转写")
     }
@@ -235,22 +234,21 @@ struct RecordingReliabilityTests {
         var captureCount = 0
         let state = fixture.state(dependencies: RecordingDependencies(
             makeCapture: { _ in captureCount += 1; return captureCount == 1 ? firstCapture : secondCapture },
-            warmUp: {},
-            transcribe: { chunk, _ in
-                await asr.wait()
-                return ASRSegment(startMs: chunk.startMs, endMs: chunk.endMs, text: "第一场原始转写")
+            transcribeFile: { url, durationMs, _ in
+                if url.path.contains("/first/") {
+                    await asr.wait()
+                    return [ASRSegment(startMs: 0, endMs: durationMs, text: "第一场原始转写")]
+                }
+                return [ASRSegment(startMs: 0, endMs: durationMs, text: "第二场原始转写")]
             }
         ))
         state.startRecordingPreview()
         await waitUntil { state.recordingStartupState == .recording }
-        var firstAudio = Self.chunk
-        firstAudio.endMs = 10_000
-        firstAudio.samples = Array(repeating: Self.chunk.samples, count: 10).flatMap { $0 }
-        firstCapture.emit(firstAudio)
-        await waitUntil { await asr.isWaiting }
-        #expect(await asr.isWaiting)
+        firstCapture.emit(Self.chunk)
+        await waitUntil { state.recordingElapsedMs == 1_000 }
         state.stopRecordingPreview()
         await waitUntil { !state.isCaptureTransitioning }
+        await waitUntil { await asr.isWaiting }
         #expect(!state.isCaptureTransitioning)
         #expect(state.activeRecordingMeetingID == nil)
         state.selectedMeetingID = "second"

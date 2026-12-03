@@ -65,7 +65,7 @@ final class RecordingAppDelegate: NSObject, NSApplicationDelegate {
     }
     let alert = NSAlert()
     alert.messageText = "停止录音并退出会小纪？"
-    alert.informativeText = "录音保存后再退出。转写中未完成的片段会保留；退出后不继续采集声音。"
+    alert.informativeText = "录音保存后再退出；退出后不继续采集声音，可在下次打开后转写。"
     alert.addButton(withTitle: "停止并退出")
     alert.addButton(withTitle: "继续录音")
     guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }

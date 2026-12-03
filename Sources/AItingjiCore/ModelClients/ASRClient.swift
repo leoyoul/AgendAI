@@ -26,4 +26,12 @@ public struct MockASRClient: ASRClient {
     public func transcribe(chunk: AudioChunk) async throws -> ASRSegment {
         ASRSegment(startMs: chunk.startMs, endMs: chunk.endMs, text: text)
     }
+
+    public func transcribeAudioFile(at fileURL: URL, durationMs: Int) async throws -> [ASRSegment] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return []
+        }
+        return [ASRSegment(startMs: 0, endMs: max(0, durationMs), text: trimmed)]
+    }
 }

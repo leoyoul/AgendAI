@@ -8,6 +8,7 @@ struct RecordingDependencies {
     var permissions: (() -> CapturePermissionSnapshot)?
     var warmUp: (() async throws -> Void)?
     var transcribe: ((AudioChunk, ModelSource) async throws -> ASRSegment)?
+    var transcribeFile: ((URL, Int, ModelSource) async throws -> [ASRSegment])?
     var audioRootURL: URL?
     var audioImportMerger: any AudioImportMerger = AVFoundationAudioImportMerger()
     var makeAudioBookmark: ((URL) throws -> Data)?

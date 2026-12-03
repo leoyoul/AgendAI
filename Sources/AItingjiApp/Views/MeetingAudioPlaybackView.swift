@@ -38,7 +38,7 @@ struct MeetingAudioPlaybackView: View {
                         Label("重新转写", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .disabled(
-                        meeting.audioFilePath == nil
+                        FinalTrackTranscriptionPlan.inputs(for: meeting).isEmpty
                             || appState.isPostprocessingSelectedMeeting
                             || appState.isMeetingAudioImporting(meeting.id)
                             || appState.hasActiveRecording
@@ -94,7 +94,7 @@ struct MeetingAudioPlaybackView: View {
             }
             Button("继续转写", role: .cancel) {}
         } message: {
-            Text("停止后会保留已经生成的转写片段，未处理的录音不会继续识别。")
+            Text("停止后会保留原有转写记录，不会覆盖已有内容。")
         }
     }
 

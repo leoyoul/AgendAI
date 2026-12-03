@@ -313,6 +313,113 @@ func openAICompatibleASRClientFallsBackToSegmentText() async throws {
 }
 
 @Test
+func openAICompatibleASRClientTranscribesFullAudioFileWithTimestampedSegments() async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ai-tingji-asr-file-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let wavURL = directory.appendingPathComponent("recording.wav")
+    let wavData = WAVEncoder.encode(chunk: AudioChunk(
+        sequence: 1,
+        startMs: 0,
+        endMs: 1_000,
+        samples: Array(repeating: 0.1, count: 16_000),
+        format: AudioFormatDescription(sampleRate: 16_000, channels: 1)
+    ))
+    try wavData.write(to: wavURL)
+
+    let source = ModelSource(
+        id: "asr-openai",
+        type: .asr,
+        name: "OpenAI ASR",
+        baseURL: "https://asr.example.test/v1/",
+        apiKey: "secret",
+        selectedModel: "Qwen3-ASR-1.7B-8bit"
+    )
+    let uploader = RecordingHTTPUploader(
+        response: HTTPUploadResponse(
+            data: #"{"text":"大家好 今天看排期","segments":[{"start":0.0,"end":3.2,"text":"大家好"},{"start":3.5,"end":7.8,"text":"今天看排期"},{"start":8.0,"end":9.0,"text":"   "}]}"#.data(using: .utf8)!,
+            statusCode: 200
+        )
+    )
+    let client = OpenAICompatibleASRClient(source: source, uploader: uploader)
+
+    let segments = try await client.transcribeAudioFile(at: wavURL, durationMs: 10_000)
+    let request = try await #require(uploader.recordedRequest())
+    let bodyText = String(decoding: request.body, as: UTF8.self)
+
+    #expect(bodyText.contains(#"filename="recording.wav""#))
+    #expect(request.body.range(of: wavData) != nil)
+    #expect(segments == [
+        ASRSegment(startMs: 0, endMs: 3_200, text: "大家好"),
+        ASRSegment(startMs: 3_500, endMs: 7_800, text: "今天看排期")
+    ])
+}
+
+@Test
+func openAICompatibleASRClientTranscribesFullAudioFileFallingBackToWholeText() async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ai-tingji-asr-file-text-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let wavURL = directory.appendingPathComponent("recording.wav")
+    try Data("RIFFstub".utf8).write(to: wavURL)
+
+    let source = ModelSource(
+        id: "asr-openai",
+        type: .asr,
+        name: "OpenAI ASR",
+        baseURL: "https://asr.example.test/v1",
+        selectedModel: "gpt-4o-transcribe"
+    )
+    let uploader = RecordingHTTPUploader(
+        response: HTTPUploadResponse(
+            data: #"{"text":"整段完整会议转写内容"}"#.data(using: .utf8)!,
+            statusCode: 200
+        )
+    )
+    let client = OpenAICompatibleASRClient(source: source, uploader: uploader)
+
+    let segments = try await client.transcribeAudioFile(at: wavURL, durationMs: 42_000)
+
+    #expect(segments == [
+        ASRSegment(startMs: 0, endMs: 42_000, text: "整段完整会议转写内容")
+    ])
+}
+
+@Test
+func openAICompatibleASRClientTranscribesFullAudioFileReturnsEmptyForBlankText() async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ai-tingji-asr-file-empty-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let wavURL = directory.appendingPathComponent("recording.wav")
+    try Data("RIFFstub".utf8).write(to: wavURL)
+
+    let source = ModelSource(
+        id: "asr-openai",
+        type: .asr,
+        name: "OpenAI ASR",
+        baseURL: "https://asr.example.test/v1",
+        selectedModel: "Qwen3-ASR-1.7B-8bit"
+    )
+    let uploader = RecordingHTTPUploader(
+        response: HTTPUploadResponse(
+            data: #"{"text":"","segments":[{"start":0.0,"end":1.0,"text":""}]}"#.data(using: .utf8)!,
+            statusCode: 200
+        )
+    )
+    let client = OpenAICompatibleASRClient(source: source, uploader: uploader)
+
+    let segments = try await client.transcribeAudioFile(at: wavURL, durationMs: 5_000)
+
+    #expect(segments.isEmpty)
+}
+
+@Test
 func asrClientErrorsAreReadableInChinese() {
     #expect(ASRClientError.missingModel.localizedDescription == "ASR 模型未选择，请先选择模型。")
     #expect(ASRClientError.invalidBaseURL.localizedDescription == "ASR 服务地址无效，请检查 baseURL。")

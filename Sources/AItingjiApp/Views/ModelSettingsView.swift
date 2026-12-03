@@ -75,7 +75,7 @@ struct ModelSettingsView: View {
                 }
             }
             if type == .asr {
-                Text("转写服务同一时间只允许启用一个；启用某个服务后，它会自动成为默认服务，其他转写服务会停用。")
+                Text("录音结束后一次性转写完整录音；同一时间只允许启用一个转写服务，启用后会自动成为默认服务，其他转写服务会停用。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if type == .meetingMinutes {

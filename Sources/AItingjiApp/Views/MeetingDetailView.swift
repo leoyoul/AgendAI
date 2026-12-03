@@ -30,7 +30,7 @@ struct MeetingDetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 header
                 if appState.isPostprocessingSelectedMeeting {
-                    PostprocessingLockBanner()
+                    PostprocessingLockBanner(phase: appState.selectedMeetingPostprocessingPhase)
                 } else if meeting.isArchived {
                     MeetingContentLockBanner(meeting: meeting)
                 }
@@ -884,20 +884,37 @@ private struct MeetingNoteImageThumbnail: View {
 }
 
 private struct PostprocessingLockBanner: View {
+    let phase: MeetingPostprocessingPhase?
+
+    private var title: String {
+        phase == .transcribing ? "完整录音转写中" : "会议纪要排队/生成中"
+    }
+
+    private var subtitle: String {
+        if phase == .transcribing {
+            return "正在将完整录音一次性发送给转写模型，完成后会自动生成正式纪要并更新标题；当前会议暂不可编辑或归档，可切换页面或开始下一场会议。"
+        }
+        return "系统会按提交顺序生成正式纪要并更新标题；当前会议暂不可编辑或归档，可切换页面或开始下一场会议。"
+    }
+
+    private var badgeText: String {
+        phase == .transcribing ? "转写中" : "处理中"
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             ProgressView()
                 .controlSize(.small)
             VStack(alignment: .leading, spacing: 4) {
-                Text("会议纪要排队/生成中")
+                Text(title)
                     .font(.headline)
                     .foregroundStyle(.orange)
-                Text("系统会按提交顺序生成正式纪要并更新标题；当前会议暂不可编辑或归档，可切换页面或开始下一场会议。")
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("处理中")
+            Text(badgeText)
                 .font(.caption.bold())
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)

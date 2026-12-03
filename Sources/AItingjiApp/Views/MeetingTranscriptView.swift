@@ -16,8 +16,26 @@ struct MeetingTranscriptView: View {
             .padding(.bottom, 8)
 
             if groups.isEmpty {
-                ContentUnavailableView("还没有转写片段", systemImage: "text.quote")
+                if let selectedMeetingID = appState.selectedMeetingID,
+                   appState.isMeetingRecording(selectedMeetingID) {
+                    ContentUnavailableView(
+                        "录音进行中",
+                        systemImage: "waveform",
+                        description: Text("停止录音后将自动一次性转写完整录音。")
+                    )
                     .frame(maxWidth: .infinity, minHeight: 180)
+                } else if appState.selectedMeetingPostprocessingPhase == .transcribing
+                            || appState.isRecordingRetranscriptionSelectedMeeting {
+                    ContentUnavailableView(
+                        "正在一次性转写完整录音",
+                        systemImage: "waveform.badge.magnifyingglass",
+                        description: Text("转写完成后内容会显示在这里。")
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 180)
+                } else {
+                    ContentUnavailableView("还没有转写片段", systemImage: "text.quote")
+                        .frame(maxWidth: .infinity, minHeight: 180)
+                }
             } else {
                 ForEach(groups) { group in
                     TranscriptDisplayGroupRow(group: group)

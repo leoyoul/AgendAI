@@ -453,6 +453,350 @@ struct AppStateRecordingFinalizationTests {
         #expect(!AppState.shouldAutomaticallyRetryASR(after: URLError(.cancelled)))
         #expect(AppState.shouldAutomaticallyRetryASR(after: URLError(.cannotConnectToHost)))
     }
+
+    @Test("stopped recording transcribes full recording once then generates meeting minutes and title")
+    func stoppedRecordingTranscribesFullAudioOnceAndGeneratesMinutes() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ai-tingji-app-post-meeting-asr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let recordingURL = try writeTestWAV(at: directory.appendingPathComponent("recording.wav"), durationSeconds: 3)
+        let micURL = try writeTestWAV(at: directory.appendingPathComponent("microphone.wav"), durationSeconds: 3)
+        let computerURL = try writeTestWAV(at: directory.appendingPathComponent("computer.wav"), durationSeconds: 3)
+
+        let store = try AppPersistenceStore(
+            path: directory.appendingPathComponent("test.sqlite").path,
+            apiKeyStore: TestModelSourceAPIKeyStore()
+        )
+        let meetingID = "meeting-post-meeting-asr"
+        try store.upsertMeeting(Meeting(
+            id: meetingID,
+            title: "新会议 1",
+            status: .processing,
+            captureSource: .mixed,
+            createdAt: Date(timeIntervalSince1970: 1_784_100_000),
+            startedAt: Date(timeIntervalSince1970: 1_784_100_010),
+            endedAt: Date(timeIntervalSince1970: 1_784_100_610),
+            audioFilePath: recordingURL.path,
+            microphoneAudioFilePath: micURL.path,
+            computerAudioFilePath: computerURL.path
+        ))
+        try store.upsertModelSource(ModelSource(
+            id: "asr-mock",
+            type: .asr,
+            name: "Mock ASR",
+            baseURL: "mock://asr",
+            selectedModel: "Qwen3-ASR-1.7B-8bit",
+            isDefault: true,
+            enabled: true
+        ))
+        try store.upsertModelSource(ModelSource(
+            id: "minutes-mock",
+            type: .agent,
+            name: "Mock meeting minutes",
+            baseURL: "mock://meeting-minutes",
+            selectedModel: "mock",
+            isDefault: true,
+            enabled: true
+        ))
+
+        let callRecorder = LockedFileURLRecorder()
+        let appState = AppState(
+            storeFactory: { store },
+            pendingTranscriptionRootURL: directory.appendingPathComponent("PendingASR"),
+            resumePendingTranscriptions: false,
+            meetingMinutesGenerator: MeetingMinutesGenerator(
+                storageDirectory: directory.appendingPathComponent("MeetingMinutes")
+            ),
+            recordingDependencies: RecordingDependencies(
+                transcribeFile: { fileURL, _, _ in
+                    callRecorder.record(fileURL)
+                    return [
+                        ASRSegment(startMs: 0, endMs: 1_500, text: "我们先同步项目进度。"),
+                        ASRSegment(startMs: 1_500, endMs: 3_000, text: "下周三前完成接口联调。")
+                    ]
+                }
+            )
+        )
+
+        appState.finalizeStoppedMeeting(meetingID: meetingID)
+        await appState.waitForPostprocessing(meetingID: meetingID)
+
+        #expect(callRecorder.recordedURLs() == [recordingURL])
+        let segments = appState.segmentsByMeeting[meetingID, default: []]
+        #expect(segments.map(\.finalText) == ["我们先同步项目进度。", "下周三前完成接口联调。"])
+        #expect(segments.map(\.startMs) == [0, 1_500])
+        #expect(segments.map(\.endMs) == [1_500, 3_000])
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.title == "项目进展与后续安排")
+        #expect(appState.meetingMinutesArtifacts[meetingID] != nil)
+        #expect(appState.recentlyCompletedMeetingIDs.contains(meetingID))
+    }
+
+    @Test("stopped recording without ASR preserves audio and allows manual one-shot retranscription")
+    func stoppedRecordingWithoutASRPreservesAudioAndAllowsManualRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ai-tingji-app-missing-asr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let recordingURL = try writeTestWAV(at: directory.appendingPathComponent("recording.wav"), durationSeconds: 2)
+        let store = try AppPersistenceStore(
+            path: directory.appendingPathComponent("test.sqlite").path,
+            apiKeyStore: TestModelSourceAPIKeyStore()
+        )
+        let meetingID = "meeting-without-asr"
+        try store.upsertMeeting(Meeting(
+            id: meetingID,
+            title: "未配置转写模型会议",
+            status: .processing,
+            captureSource: .microphone,
+            createdAt: Date(timeIntervalSince1970: 1_784_100_000),
+            startedAt: Date(timeIntervalSince1970: 1_784_100_010),
+            endedAt: Date(timeIntervalSince1970: 1_784_100_610),
+            audioFilePath: recordingURL.path
+        ))
+
+        let appState = AppState(
+            storeFactory: { store },
+            pendingTranscriptionRootURL: directory.appendingPathComponent("PendingASR"),
+            resumePendingTranscriptions: false,
+            recordingDependencies: RecordingDependencies(
+                transcribeFile: { _, durationMs, _ in
+                    [ASRSegment(startMs: 0, endMs: durationMs, text: "补配模型后一次性转写成功")]
+                }
+            )
+        )
+        appState.selectedMeetingID = meetingID
+
+        appState.finalizeStoppedMeeting(meetingID: meetingID)
+        await appState.waitForPostprocessing(meetingID: meetingID)
+
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .failed)
+        #expect(appState.segmentsByMeeting[meetingID, default: []].isEmpty)
+        #expect(FileManager.default.fileExists(atPath: recordingURL.path))
+
+        appState.addModelSource(type: .asr)
+        var asrSource = try #require(appState.modelSources.first(where: { $0.type == .asr }))
+        asrSource.baseURL = "mock://asr"
+        asrSource.selectedModel = "Qwen3-ASR-1.7B-8bit"
+        asrSource.enabled = true
+        asrSource.isDefault = true
+        appState.updateModelSource(asrSource)
+        appState.retranscribeSelectedMeetingFromRecording()
+        await appState.waitForRecordingRetranscription()
+
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
+        #expect(appState.segmentsByMeeting[meetingID]?.map(\.finalText) == ["补配模型后一次性转写成功"])
+    }
+
+    @Test("manual retranscription replaces transcript without overwriting existing minutes and preserves segments on failure")
+    func manualRetranscriptionDoesNotOverwriteMinutesAndPreservesSegmentsOnFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ai-tingji-app-manual-retranscribe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let recordingURL = try writeTestWAV(at: directory.appendingPathComponent("recording.wav"), durationSeconds: 2)
+        let store = try AppPersistenceStore(
+            path: directory.appendingPathComponent("test.sqlite").path,
+            apiKeyStore: TestModelSourceAPIKeyStore()
+        )
+        let meetingID = "meeting-manual-retranscribe"
+        try store.upsertMeeting(Meeting(
+            id: meetingID,
+            title: "已有纪要的会议",
+            status: .done,
+            captureSource: .microphone,
+            createdAt: Date(timeIntervalSince1970: 1_784_100_000),
+            startedAt: Date(timeIntervalSince1970: 1_784_100_010),
+            endedAt: Date(timeIntervalSince1970: 1_784_100_610),
+            audioFilePath: recordingURL.path
+        ))
+        try store.upsertSegment(TranscriptSegment(
+            id: "old-segment",
+            meetingID: meetingID,
+            startMs: 0,
+            endMs: 2_000,
+            speakerLabel: "未分配发言人",
+            rawText: "旧转写内容",
+            processedText: "旧转写内容",
+            finalText: "旧转写内容"
+        ))
+        try store.upsertModelSource(ModelSource(
+            id: "asr-mock",
+            type: .asr,
+            name: "Mock ASR",
+            baseURL: "mock://asr",
+            selectedModel: "Qwen3-ASR-1.7B-8bit",
+            isDefault: true,
+            enabled: true
+        ))
+        try store.upsertModelSource(ModelSource(
+            id: "minutes-mock",
+            type: .agent,
+            name: "Mock meeting minutes",
+            baseURL: "mock://meeting-minutes",
+            selectedModel: "mock",
+            isDefault: true,
+            enabled: true
+        ))
+
+        let shouldFail = LockedFlag(false)
+        let appState = AppState(
+            storeFactory: { store },
+            pendingTranscriptionRootURL: directory.appendingPathComponent("PendingASR"),
+            resumePendingTranscriptions: false,
+            meetingMinutesGenerator: MeetingMinutesGenerator(
+                storageDirectory: directory.appendingPathComponent("MeetingMinutes")
+            ),
+            recordingDependencies: RecordingDependencies(
+                transcribeFile: { _, durationMs, _ in
+                    if shouldFail.get() {
+                        throw ASRClientError.invalidResponseStatus(500, "server error")
+                    }
+                    return [ASRSegment(startMs: 0, endMs: durationMs, text: "新的一次性转写内容")]
+                }
+            )
+        )
+        appState.selectedMeetingID = meetingID
+
+        appState.finalizeStoppedMeeting(meetingID: meetingID)
+        await appState.waitForPostprocessing(meetingID: meetingID)
+        let originalMinutes = try #require(appState.meetingMinutesArtifacts[meetingID])
+
+        appState.retranscribeSelectedMeetingFromRecording()
+        await appState.waitForRecordingRetranscription()
+
+        #expect(appState.segmentsByMeeting[meetingID]?.map(\.finalText) == ["新的一次性转写内容"])
+        #expect(appState.meetingMinutesArtifacts[meetingID] == originalMinutes)
+
+        shouldFail.set(true)
+        appState.retranscribeSelectedMeetingFromRecording()
+        await appState.waitForRecordingRetranscription()
+
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .failed)
+        #expect(appState.segmentsByMeeting[meetingID]?.map(\.finalText) == ["新的一次性转写内容"])
+    }
+
+    @Test("interrupted post-meeting transcription resumes after app restart")
+    func interruptedPostMeetingTranscriptionResumesAfterRestart() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ai-tingji-app-resume-asr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let recordingURL = try writeTestWAV(at: directory.appendingPathComponent("recording.wav"), durationSeconds: 2)
+        let store = try AppPersistenceStore(
+            path: directory.appendingPathComponent("test.sqlite").path,
+            apiKeyStore: TestModelSourceAPIKeyStore()
+        )
+        let meetingID = "meeting-interrupted-asr"
+        try store.upsertMeeting(Meeting(
+            id: meetingID,
+            title: "新会议 1",
+            status: .processing,
+            captureSource: .microphone,
+            createdAt: Date(timeIntervalSince1970: 1_784_100_000),
+            startedAt: Date(timeIntervalSince1970: 1_784_100_010),
+            endedAt: Date(timeIntervalSince1970: 1_784_100_610),
+            audioFilePath: recordingURL.path
+        ))
+        try store.upsertModelSource(ModelSource(
+            id: "asr-mock",
+            type: .asr,
+            name: "Mock ASR",
+            baseURL: "mock://asr",
+            selectedModel: "Qwen3-ASR-1.7B-8bit",
+            isDefault: true,
+            enabled: true
+        ))
+        try store.upsertModelSource(ModelSource(
+            id: "minutes-mock",
+            type: .agent,
+            name: "Mock meeting minutes",
+            baseURL: "mock://meeting-minutes",
+            selectedModel: "mock",
+            isDefault: true,
+            enabled: true
+        ))
+        try store.setAppSetting(
+            AppSettingKey.pendingPostprocessMeetingIDs,
+            value: "[\"\(meetingID)\"]"
+        )
+
+        let appState = AppState(
+            storeFactory: { store },
+            pendingTranscriptionRootURL: directory.appendingPathComponent("PendingASR"),
+            resumePendingTranscriptions: true,
+            meetingMinutesGenerator: MeetingMinutesGenerator(
+                storageDirectory: directory.appendingPathComponent("MeetingMinutes")
+            ),
+            recordingDependencies: RecordingDependencies(
+                transcribeFile: { _, durationMs, _ in
+                    [ASRSegment(startMs: 0, endMs: durationMs, text: "重启后恢复的一次性转写内容")]
+                }
+            )
+        )
+
+        for _ in 0..<150 {
+            if appState.meetings.first(where: { $0.id == meetingID })?.status == .done {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        #expect(appState.meetings.first(where: { $0.id == meetingID })?.status == .done)
+        #expect(appState.segmentsByMeeting[meetingID]?.map(\.finalText) == ["重启后恢复的一次性转写内容"])
+        #expect(appState.meetingMinutesArtifacts[meetingID] != nil)
+    }
+}
+
+private func writeTestWAV(at url: URL, durationSeconds: Int) throws -> URL {
+    let sampleCount = max(1, durationSeconds * 16_000)
+    let samples = (0..<sampleCount).map { index in
+        Float(sin(Double(index) * 0.05) * 0.2)
+    }
+    let wavData = WAVEncoder.encode(chunk: AudioChunk(
+        sequence: 1,
+        startMs: 0,
+        endMs: durationSeconds * 1_000,
+        samples: samples,
+        format: AudioFormatDescription(sampleRate: 16_000, channels: 1)
+    ))
+    try wavData.write(to: url)
+    return url
+}
+
+private final class LockedFileURLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+
+    func record(_ url: URL) {
+        lock.withLock { urls.append(url) }
+    }
+
+    func recordedURLs() -> [URL] {
+        lock.withLock { urls }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ value: Bool) {
+        self.value = value
+    }
+
+    func get() -> Bool {
+        lock.withLock { value }
+    }
+
+    func set(_ newValue: Bool) {
+        lock.withLock { value = newValue }
+    }
 }
 
 private final class ASRSelectionFixture {

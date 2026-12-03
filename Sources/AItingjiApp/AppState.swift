@@ -52,6 +52,11 @@ enum RecordingStartupError: LocalizedError {
     }
 }
 
+enum MeetingPostprocessingPhase: Equatable, Sendable {
+    case transcribing
+    case generatingMinutes
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -74,28 +79,26 @@ final class AppState {
     @ObservationIgnored private var audioImportWorkerTasks: [Meeting.ID: Task<AudioImportMergeResult, Error>] = [:]
     private var activeCapture: AudioCaptureSession?
     private(set) var activeRecordingMeetingID: Meeting.ID?
-    private var liveChunkAccumulator = AudioChunkAccumulator(targetDurationMs: 10_000)
-    private var liveRecordingOffsetMs = 0
     @ObservationIgnored private var captureCallbackBuffer = CaptureCallbackBuffer()
     @ObservationIgnored private var recordingStartupTask: Task<Void, Never>?
     private var activeCaptureID: UUID?
     private var isResumingCapture = false
     @ObservationIgnored private var pendingTranscriptionQueue: PendingTranscriptionQueue?
-    private var pendingTranscriptionWorkers: [Meeting.ID: Task<Void, Never>] = [:]
-    private var pendingTranscriptionWriteCounts: [Meeting.ID: Int] = [:]
-    private var unresolvedTranscriptionCounts: [Meeting.ID: Int] = [:]
     private var isStoppingCapture = false
     private var isCaptureTransitionInFlight = false
     private var postprocessingTasks: [Meeting.ID: Task<Void, Never>] = [:]
-    private var recordingFinalizationTasks: [Meeting.ID: Task<Void, Never>] = [:]
     @ObservationIgnored private var meetingMinutesGenerationTasks: [Meeting.ID: Task<Void, Never>] = [:]
     private var pendingPostprocessRecoveryMeetingIDs: Set<Meeting.ID> = []
     private(set) var postprocessingMeetingIDs: Set<Meeting.ID> = []
+    private(set) var postprocessingPhaseByMeeting: [Meeting.ID: MeetingPostprocessingPhase] = [:]
     private(set) var recentlyCompletedMeetingIDs: Set<Meeting.ID> = []
     private var recordingRetranscriptionTask: Task<Void, Never>?
     private(set) var recordingRetranscriptionMeetingID: Meeting.ID?
     var isPostprocessingSelectedMeeting: Bool {
         selectedMeetingID.map(isMeetingMinutesActive) ?? false
+    }
+    var selectedMeetingPostprocessingPhase: MeetingPostprocessingPhase? {
+        selectedMeetingID.flatMap { postprocessingPhaseByMeeting[$0] }
     }
     var isRecordingRetranscriptionSelectedMeeting: Bool {
         recordingRetranscriptionMeetingID == selectedMeetingID
@@ -270,6 +273,7 @@ final class AppState {
     func isMeetingProtectedFromMutation(_ meetingID: Meeting.ID) -> Bool {
         activeRecordingMeetingID == meetingID
             || isMeetingMinutesActive(meetingID)
+            || recordingRetranscriptionMeetingID == meetingID
             || isAudioImportActive(meetingID)
     }
 
@@ -1223,7 +1227,7 @@ final class AppState {
                 )
                 persistedMicrophoneDeviceID = snapshot.appSettings[AppSettingKey.microphoneDeviceID]
                 shouldSeedMeetingMinutesModel = snapshot.appSettings[AppSettingKey.meetingMinutesModelSeeded] != "true"
-                statusMessage = "本地数据库已初始化，请新建会议并配置 ASR 服务后开始录音。"
+                statusMessage = "本地数据库已初始化，请新建会议开始录音，结束后会自动一次性转写并生成纪要。"
             } else {
                 meetings = snapshot.meetings
                 let initialVisibleMeetings = Self.visibleMeetings(from: snapshot.meetings, limit: Self.meetingPageSize)
@@ -1633,7 +1637,7 @@ final class AppState {
         selectedMeetingID = meeting.id
         refreshVisibleMeetings()
         exportPreview = ""
-        statusMessage = "已创建会议，开始录音后会写入实时片段。"
+        statusMessage = "已创建会议，开始录音即可录制，结束后会自动一次性转写。"
         return meeting.id
     }
 
@@ -1846,9 +1850,15 @@ final class AppState {
         }
         postprocessingTasks[meetingID]?.cancel()
         postprocessingTasks.removeValue(forKey: meetingID)
+        if recordingRetranscriptionMeetingID == meetingID {
+            recordingRetranscriptionTask?.cancel()
+            recordingRetranscriptionTask = nil
+            recordingRetranscriptionMeetingID = nil
+        }
         meetingMinutesGenerationTasks[meetingID]?.cancel()
         meetingMinutesGenerationTasks.removeValue(forKey: meetingID)
         postprocessingMeetingIDs.remove(meetingID)
+        postprocessingPhaseByMeeting.removeValue(forKey: meetingID)
         generatingMeetingMinutesIDs.remove(meetingID)
         _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
         appendDebugLog(category: "归档", message: "检测到外部归档，已取消正在运行的会议任务。", meetingID: meetingID)
@@ -1882,6 +1892,7 @@ final class AppState {
             diarizationRunsByMeeting.removeValue(forKey: meetingID)
             diarizationMappingsByMeeting.removeValue(forKey: meetingID)
             meetingMinutesArtifacts.removeValue(forKey: meetingID)
+            postprocessingPhaseByMeeting.removeValue(forKey: meetingID)
             workItems = (try? store.loadWorkItems()) ?? workItems.filter { $0.sourceMeetingID != meetingID }
             recentlyCompletedMeetingIDs.remove(meetingID)
             if selectedMeetingID == meetingID {
@@ -2264,10 +2275,7 @@ final class AppState {
 
         let source = selectedCaptureSource
         activeRecordingMeetingID = recordingMeetingID
-        liveRecordingOffsetMs = 0
-        liveChunkAccumulator.reset()
         captureCallbackBuffer.reset()
-        unresolvedTranscriptionCounts[recordingMeetingID] = 0
         do {
             try prepareMeetingAudioWriter()
         } catch {
@@ -2275,7 +2283,7 @@ final class AppState {
             setRecordingStartFailure("录音未开始：会议音频文件创建失败：\(error.localizedDescription)", canSwitchToMicrophone: false)
             return
         }
-        statusMessage = "正在预热转写模型。"
+        statusMessage = "正在启动\(source.displayName)采集。"
 
         beginCaptureStartup(meetingID: recordingMeetingID, source: source, resuming: false)
     }
@@ -2290,9 +2298,10 @@ final class AppState {
         recordingStartupTask = Task {
             do {
                 guard activeCaptureID == captureID, !Task.isCancelled else { return }
-                try await warmUpRealtimeModels()
-                guard activeCaptureID == captureID, !Task.isCancelled else { return }
-                statusMessage = "模型预热完成，正在启动\(source.displayName)采集。"
+                if let warmUp = recordingDependencies.warmUp {
+                    try await warmUp()
+                    guard activeCaptureID == captureID, !Task.isCancelled else { return }
+                }
                 try await capture.start(callbacks: makeAudioCaptureCallbacks(captureID: captureID))
                 guard activeCaptureID == captureID, !Task.isCancelled else {
                     // 某些采集器不会响应任务取消；迟到启动只清理它自己。
@@ -2309,7 +2318,7 @@ final class AppState {
                 recordingStartupError = nil
                 canSwitchFailedStartToMicrophone = false
                 pausedCaptureSource = nil
-                statusMessage = "\(source.displayName)采集中。"
+                statusMessage = "\(source.displayName)录音中，停止后将自动一次性转写。"
             } catch {
                 await capture.stop()
                 guard activeCaptureID == captureID else { return }
@@ -2457,10 +2466,6 @@ final class AppState {
             }
             await capture?.stop()
             drainCaptureCallbackBuffer()
-            flushLiveChunkAccumulator()
-            if let activeRecordingMeetingID {
-                await waitForPendingTranscriptionWrites(meetingID: activeRecordingMeetingID)
-            }
             activeCaptureID = nil
             // pause 后立刻把 WAV header + PCM 落盘，避免硬崩后留下头字段过期的 WAV。
             do {
@@ -2510,17 +2515,15 @@ final class AppState {
             return
         }
 
-        guard let meetingAudioWriters else {
+        guard meetingAudioWriters != nil else {
             recordingStartupState = .paused
             recordingStartupError = "继续录音失败：找不到当前会议的音频写入器。"
             statusMessage = recordingStartupError ?? "继续录音失败。"
             return
         }
-        liveRecordingOffsetMs = meetingAudioWriters.mixedDurationMs
-        liveChunkAccumulator.reset()
         captureCallbackBuffer.reset()
         isStoppingCapture = false
-        statusMessage = "正在继续录音，预热转写模型。"
+        statusMessage = "正在继续\(source.displayName)采集。"
 
         beginCaptureStartup(meetingID: recordingMeetingID, source: source, resuming: true)
     }
@@ -2560,7 +2563,7 @@ final class AppState {
         recordingStartupError = nil
         canSwitchFailedStartToMicrophone = false
         pausedCaptureSource = nil
-        statusMessage = "录音已停止，正在保存录音和实时记录。"
+        statusMessage = "录音已停止，正在保存录音文件。"
         Task {
             defer {
                 isStoppingCapture = false
@@ -2568,20 +2571,12 @@ final class AppState {
             }
             await capture?.stop()
             drainCaptureCallbackBuffer()
-            flushLiveChunkAccumulator()
             activeCaptureID = nil
-            if let stoppingMeetingID {
-                await waitForPendingTranscriptionWrites(meetingID: stoppingMeetingID)
-            }
             finishMeetingAudioWriter()
             activeRecordingMeetingID = nil
             if let stoppingMeetingID {
-                // 采集和音频保存已完成；后台 ASR 不再占用录音切换锁。
-                recordingFinalizationTasks[stoppingMeetingID] = Task {
-                    await waitForPendingLiveTranscription(meetingID: stoppingMeetingID)
-                    recordingFinalizationTasks[stoppingMeetingID] = nil
-                    finalizeStoppedMeeting(meetingID: stoppingMeetingID)
-                }
+                // 采集和音频保存已完成；后台一次性转写与纪要生成不再占用录音切换锁。
+                finalizeStoppedMeeting(meetingID: stoppingMeetingID)
             } else {
                 statusMessage = "录音已停止。录音文件已保存，可在会议详情回放。"
             }
@@ -2678,11 +2673,10 @@ final class AppState {
             return
         }
         guard !postprocessingMeetingIDs.contains(selectedMeetingID) else {
-            statusMessage = "当前会议正在生成会议纪要，请等待完成。"
+            statusMessage = "当前会议正在自动转写或生成会议纪要，请等待完成。"
             return
         }
-        guard let audioFilePath = meeting.audioFilePath,
-              FileManager.default.fileExists(atPath: audioFilePath) else {
+        guard !FinalTrackTranscriptionPlan.inputs(for: meeting).isEmpty else {
             statusMessage = "当前会议没有可用的完整录音。"
             return
         }
@@ -2695,10 +2689,13 @@ final class AppState {
         recordingRetranscriptionTask = Task {
             await retranscribeMeetingFromRecording(
                 meetingID: selectedMeetingID,
-                audioFilePath: audioFilePath,
                 asrSource: asrSource
             )
         }
+    }
+
+    func waitForRecordingRetranscription() async {
+        await recordingRetranscriptionTask?.value
     }
 
     func stopSelectedRecordingRetranscription() {
@@ -3851,163 +3848,235 @@ final class AppState {
             ?? modelSources.first { $0.type == type && $0.enabled }
     }
 
+    private enum FullRecordingTranscriptionOutcome: Equatable {
+        case succeeded(segmentCount: Int)
+        case emptyAudio
+        case cancelled
+        case failed(message: String)
+    }
+
+    private func transcribeRecordingFile(
+        at fileURL: URL,
+        durationMs: Int,
+        using source: ModelSource
+    ) async throws -> [ASRSegment] {
+        if let transcribeFile = recordingDependencies.transcribeFile {
+            return try await transcribeFile(fileURL, durationMs, source)
+        }
+        if source.baseURL.hasPrefix("mock://") {
+            return try await MockASRClient(text: "会后完整录音转写内容")
+                .transcribeAudioFile(at: fileURL, durationMs: durationMs)
+        }
+        return try await OpenAICompatibleASRClient(
+            source: source,
+            uploader: URLSessionDataUploader(session: HTTPSessionFactory.asr())
+        ).transcribeAudioFile(at: fileURL, durationMs: durationMs)
+    }
+
     private func retranscribeMeetingFromRecording(
         meetingID: Meeting.ID,
-        audioFilePath: String,
-        asrSource: ModelSource,
-        isUserInitiated: Bool = true
+        asrSource: ModelSource
     ) async {
-        if isUserInitiated {
-            recordingRetranscriptionMeetingID = meetingID
-        }
+        recordingRetranscriptionMeetingID = meetingID
         defer {
-            if isUserInitiated {
-                recordingRetranscriptionMeetingID = nil
-                recordingRetranscriptionTask = nil
-            }
+            recordingRetranscriptionMeetingID = nil
+            recordingRetranscriptionTask = nil
         }
+
+        let hadOriginalSegments = !segmentsByMeeting[meetingID, default: []].isEmpty
         updateMeeting(id: meetingID) { meeting in
             meeting.status = .processing
-            meeting.minutesGenerationError = nil
             meeting.diarizationStatus = .notStarted
         }
-        statusMessage = "正在读取录音并准备重新转写。"
+        if selectedMeetingID == meetingID {
+            statusMessage = "正在读取完整录音并准备一次性重新转写。"
+        }
 
-        var completedSegments = 0
-        var skippedTurns = 0
-        var failedTurns = 0
-        var emptyTextTurns = 0
-        var firstTranscriptionError: String?
-        var originalSegments: [TranscriptSegment] = []
-        var turnCount = 0
-        do {
-            try Task.checkCancellation()
-            let meeting = meetings.first(where: { $0.id == meetingID })
-            let inputs = meeting.map { FinalTrackTranscriptionPlan.inputs(for: $0) }
-                ?? [FinalTrackTranscriptionInput(track: .mixed, audioFilePath: audioFilePath)]
-            guard !inputs.isEmpty else {
-                throw WAVAudioSegmentReaderError.fileTooSmall
-            }
-            var chunksByTrack: [(FinalTrackTranscriptionInput, [AudioChunk])] = []
-            for input in inputs {
-                try Task.checkCancellation()
-                let url = URL(fileURLWithPath: input.audioFilePath)
-                _ = try MeetingAudioFileRepair.repairLegacyZeroHeaderIfNeeded(url: url)
-                let audioDurationMs = try WAVAudioSegmentReader.durationMs(from: url)
-                guard audioDurationMs > 0 else {
-                    continue
-                }
-                let chunks = try WAVAudioSegmentReader.readChunks(from: url, chunkDurationMs: 10_000)
-                guard !chunks.isEmpty else {
-                    continue
-                }
-                chunksByTrack.append((input, chunks))
-            }
-            guard !chunksByTrack.isEmpty else {
-                throw WAVAudioSegmentReaderError.fileTooSmall
-            }
-            turnCount = chunksByTrack.reduce(0) { $0 + $1.1.count }
-            try Task.checkCancellation()
+        let outcome = await transcribeFullRecording(
+            meetingID: meetingID,
+            asrSource: asrSource,
+            mode: "手动重新转写"
+        )
 
-            originalSegments = segmentsByMeeting[meetingID, default: []]
-            clearTranscriptSegments(meetingID: meetingID)
-            // 会议级人工 mapping 是独立事实；重新转写不能清掉。
-            try Task.checkCancellation()
-
-            var sequence = 0
-            for (input, chunks) in chunksByTrack {
-                for (index, chunk) in chunks.enumerated() {
-                    try Task.checkCancellation()
-                    sequence += 1
-                    let speechQuality = SpeechQualityGate.analyze(chunk)
-                    if !speechQuality.shouldTranscribe {
-                        skippedTurns += 1
-                        continue
-                    }
-                    statusMessage = "\(finalDiarizationTrackName(input.track))重新转写中：\(index + 1)/\(chunks.count)。"
-                    do {
-                        let asr = try await transcribeRecordingChunk(chunk, using: asrSource)
-                        try Task.checkCancellation()
-                        let text = asr.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !text.isEmpty else {
-                            emptyTextTurns += 1
-                            skippedTurns += 1
-                            continue
-                        }
-                        let segment = try appendASRSegment(
-                            asr,
-                            meetingID: meetingID,
-                            sequence: sequence,
-                            speaker: disabledSpeakerResolution(),
-                            sourceTrack: input.track,
-                            deduplicate: false
-                        )
-                        if !segment.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            completedSegments += 1
-                        }
-                    } catch {
-                        if error is CancellationError || Task.isCancelled {
-                            throw CancellationError()
-                        }
-                        failedTurns += 1
-                        if firstTranscriptionError == nil {
-                            firstTranscriptionError = errorDescription(from: error)
-                        }
-                        skippedTurns += 1
-                        statusMessage = "\(finalDiarizationTrackName(input.track))片段 \(index + 1)/\(chunks.count) 转写失败，已跳过：\(errorDescription(from: error))"
-                    }
-                }
-            }
-
-            if completedSegments > 0 {
-                updateMeeting(id: meetingID) { meeting in
-                    meeting.status = .done
-                    meeting.diarizationStatus = .notStarted
-                }
-                let skippedMessage = skippedTurns > 0 ? "，跳过 \(skippedTurns) 个空白或失败片段" : ""
-                statusMessage = "录音重新转写完成：生成 \(completedSegments) 个片段\(skippedMessage)。"
-            } else {
-                if !originalSegments.isEmpty {
-                    restoreTranscriptSegments(originalSegments)
-                }
-                updateMeeting(id: meetingID) { meeting in
-                    meeting.status = .failed
-                    meeting.diarizationStatus = .notStarted
-                }
-                statusMessage = recordingRetranscriptionEmptyResultMessage(
-                    skippedTurns: skippedTurns,
-                    failedTurns: failedTurns,
-                    emptyTextTurns: emptyTextTurns,
-                    firstTranscriptionError: firstTranscriptionError,
-                    restoredOriginalCount: originalSegments.count
-                )
-            }
-            refreshExportPreview()
-        } catch is CancellationError {
-            if completedSegments == 0, !originalSegments.isEmpty {
-                restoreTranscriptSegments(originalSegments)
-            }
+        switch outcome {
+        case .succeeded(let segmentCount):
             updateMeeting(id: meetingID) { meeting in
                 meeting.status = .done
                 meeting.diarizationStatus = .notStarted
             }
-            refreshExportPreview()
-            let segmentMessage = completedSegments > 0 ? "，已保留 \(completedSegments) 个已完成片段" : ""
-            let totalMessage = turnCount > 0 ? "，共 \(turnCount) 个待处理片段" : ""
-            let restoreMessage = completedSegments == 0 && !originalSegments.isEmpty ? "，已恢复原有 \(originalSegments.count) 个片段" : ""
-            statusMessage = "已停止录音重新转写\(segmentMessage)\(totalMessage)\(restoreMessage)。"
-        } catch {
-            if completedSegments == 0, !originalSegments.isEmpty {
-                restoreTranscriptSegments(originalSegments)
+            if selectedMeetingID == meetingID {
+                statusMessage = "录音重新转写完成：生成 \(segmentCount) 个片段（已有会议纪要未自动覆盖）。"
+                refreshExportPreview()
             }
+        case .emptyAudio:
             updateMeeting(id: meetingID) { meeting in
                 meeting.status = .failed
                 meeting.diarizationStatus = .notStarted
             }
-            let restoreMessage = completedSegments == 0 && !originalSegments.isEmpty ? " 已恢复原有 \(originalSegments.count) 个片段。" : ""
-            statusMessage = "录音重新转写失败：\(errorDescription(from: error))\(restoreMessage)"
+            let preservedSuffix = hadOriginalSegments ? "，已保留原有转写记录" : ""
+            if selectedMeetingID == meetingID {
+                statusMessage = "录音时长为 0，没有可转写的内容\(preservedSuffix)。"
+                refreshExportPreview()
+            }
+        case .cancelled:
+            updateMeeting(id: meetingID) { meeting in
+                meeting.status = .done
+                meeting.diarizationStatus = .notStarted
+            }
+            let preservedSuffix = hadOriginalSegments ? "，已保留原有转写记录" : ""
+            if selectedMeetingID == meetingID {
+                statusMessage = "已停止录音重新转写\(preservedSuffix)。"
+                refreshExportPreview()
+            }
+        case .failed(let message):
+            updateMeeting(id: meetingID) { meeting in
+                meeting.status = .failed
+                meeting.diarizationStatus = .notStarted
+            }
+            let preservedSuffix = hadOriginalSegments ? " 已保留原有转写记录。" : ""
+            if selectedMeetingID == meetingID {
+                statusMessage = "录音重新转写失败：\(message)\(preservedSuffix)"
+                refreshExportPreview()
+            }
         }
+    }
 
+    private func transcribeFullRecording(
+        meetingID: Meeting.ID,
+        asrSource: ModelSource,
+        mode: String
+    ) async -> FullRecordingTranscriptionOutcome {
+        do {
+            try Task.checkCancellation()
+            guard let meeting = meetings.first(where: { $0.id == meetingID }) else {
+                return .failed(message: "找不到对应会议。")
+            }
+            let inputs = FinalTrackTranscriptionPlan.inputs(for: meeting)
+            guard !inputs.isEmpty else {
+                return .failed(message: "找不到可用的录音文件。")
+            }
+
+            var validInputs: [(input: FinalTrackTranscriptionInput, url: URL, durationMs: Int)] = []
+            for input in inputs {
+                try Task.checkCancellation()
+                let url = URL(fileURLWithPath: input.audioFilePath)
+                _ = try MeetingAudioFileRepair.repairLegacyZeroHeaderIfNeeded(url: url)
+                let durationMs = try WAVAudioSegmentReader.durationMs(from: url)
+                guard durationMs > 0 else {
+                    continue
+                }
+                validInputs.append((input, url, durationMs))
+            }
+            guard !validInputs.isEmpty else {
+                return .emptyAudio
+            }
+
+            let modelName = asrSource.selectedModel ?? asrSource.name
+            var collected: [(order: Int, track: AudioCaptureTrack, segment: ASRSegment)] = []
+            var order = 0
+
+            for (index, item) in validInputs.enumerated() {
+                try Task.checkCancellation()
+                let durationText = RecordingControlPresentation.formattedElapsedTime(milliseconds: item.durationMs)
+                if selectedMeetingID == meetingID {
+                    if validInputs.count == 1 {
+                        statusMessage = "正在一次性转写完整录音（\(durationText)）…"
+                    } else {
+                        statusMessage = "正在一次性转写\(finalDiarizationTrackName(item.input.track))（\(index + 1)/\(validInputs.count)，\(durationText)）…"
+                    }
+                }
+                appendDebugLog(
+                    category: "转写",
+                    message: "\(mode)开始：文件=\(item.url.lastPathComponent)；时长=\(durationText)；模型=\(modelName)。",
+                    meetingID: meetingID
+                )
+
+                let segments = try await transcribeRecordingFile(
+                    at: item.url,
+                    durationMs: item.durationMs,
+                    using: asrSource
+                )
+                try Task.checkCancellation()
+                for asrSegment in segments {
+                    let trimmed = asrSegment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else {
+                        continue
+                    }
+                    order += 1
+                    collected.append((
+                        order: order,
+                        track: item.input.track,
+                        segment: ASRSegment(
+                            startMs: asrSegment.startMs,
+                            endMs: asrSegment.endMs,
+                            text: trimmed
+                        )
+                    ))
+                }
+            }
+
+            guard !collected.isEmpty else {
+                let message = "转写模型未返回有效文字。"
+                appendDebugLog(
+                    category: "转写",
+                    message: "\(mode)未生成有效片段：模型=\(modelName)；原因=\(message)",
+                    meetingID: meetingID
+                )
+                return .failed(message: message)
+            }
+
+            let sortedCollected = collected.sorted { left, right in
+                if left.segment.startMs != right.segment.startMs {
+                    return left.segment.startMs < right.segment.startMs
+                }
+                if left.segment.endMs != right.segment.endMs {
+                    return left.segment.endMs < right.segment.endMs
+                }
+                return left.order < right.order
+            }
+
+            let speaker = disabledSpeakerResolution()
+            let replacementSegments = sortedCollected.enumerated().map { index, item in
+                TranscriptSegment(
+                    id: "segment_\(meetingID)_asr_\(index + 1)_\(UUID().uuidString)",
+                    meetingID: meetingID,
+                    startMs: item.segment.startMs,
+                    endMs: item.segment.endMs,
+                    speakerLabel: speaker.label,
+                    autoSpeakerLabel: speaker.autoLabel,
+                    sourceTrack: item.track,
+                    personID: speaker.personID,
+                    personName: speaker.personName,
+                    confidence: speaker.confidence,
+                    rawText: item.segment.text,
+                    processedText: item.segment.text,
+                    finalText: item.segment.text
+                )
+            }
+
+            // 会议级人工 mapping 是独立事实；重新转写不能清掉。
+            replaceTranscriptSegments(meetingID: meetingID, with: replacementSegments)
+            if selectedMeetingID == meetingID {
+                refreshExportPreview()
+            }
+            appendDebugLog(
+                category: "转写",
+                message: "\(mode)完成：模型=\(modelName)；片段数=\(replacementSegments.count)。",
+                meetingID: meetingID
+            )
+            return .succeeded(segmentCount: replacementSegments.count)
+        } catch is CancellationError {
+            appendDebugLog(category: "转写", message: "\(mode)已取消。", meetingID: meetingID)
+            return .cancelled
+        } catch {
+            let reason = errorDescription(from: error)
+            appendDebugLog(
+                category: "转写",
+                message: "\(mode)失败：失败原因=\(reason)；错误类型=\(errorTypeDescription(from: error))。",
+                meetingID: meetingID
+            )
+            return .failed(message: reason)
+        }
     }
 
     private func runFinalSpeakerProcessing(meetingID: Meeting.ID) async {
@@ -4265,53 +4334,6 @@ final class AppState {
         ).transcribe(chunk: chunk)
     }
 
-    private func recordingRetranscriptionEmptyResultMessage(
-        skippedTurns: Int,
-        failedTurns: Int,
-        emptyTextTurns: Int,
-        firstTranscriptionError: String?,
-        restoredOriginalCount: Int
-    ) -> String {
-        let detail: String
-        if let firstTranscriptionError {
-            detail = "ASR 转写全部失败，首个错误：\(firstTranscriptionError)"
-        } else if emptyTextTurns > 0 {
-            detail = "ASR 对 \(emptyTextTurns) 个片段返回空文本"
-        } else if skippedTurns > 0 {
-            detail = "所有片段被判定为空白、低质量或转写失败"
-        } else {
-            detail = "录音没有生成可转写片段"
-        }
-        let failedMessage = failedTurns > 0 ? "，失败片段 \(failedTurns) 个" : ""
-        let restoreMessage = restoredOriginalCount > 0 ? "，已恢复原有 \(restoredOriginalCount) 个片段" : ""
-        return "录音重新转写未生成有效片段：\(detail)\(failedMessage)\(restoreMessage)。"
-    }
-
-    private func clearTranscriptSegments(meetingID: Meeting.ID) {
-        let existingSegments = segmentsByMeeting[meetingID, default: []]
-        segmentsByMeeting[meetingID] = []
-        for segment in existingSegments {
-            do {
-                try store?.deleteSegment(id: segment.id)
-            } catch {
-                statusMessage = "旧转写片段删除失败：\(error.localizedDescription)"
-            }
-        }
-        refreshExportPreview()
-    }
-
-    private func restoreTranscriptSegments(_ segments: [TranscriptSegment]) {
-        guard let meetingID = segments.first?.meetingID else {
-            return
-        }
-        let restored = segments.sorted { $0.startMs < $1.startMs }
-        segmentsByMeeting[meetingID] = restored
-        for segment in restored {
-            persistSegment(segment)
-        }
-        refreshExportPreview()
-    }
-
     private func appendASRSegment(
         _ asr: ASRSegment,
         meetingID: Meeting.ID,
@@ -4426,9 +4448,6 @@ final class AppState {
         } catch {
             statusMessage = "会议音频保存失败：\(error.localizedDescription)"
         }
-        for transcribableChunk in liveChunkAccumulator.appendAll(chunk) {
-            enqueueLiveTranscriptionChunk(transcribableChunk)
-        }
     }
 
     private func handleTrackChunk(_ track: AudioCaptureTrack, _ chunk: AudioChunk) {
@@ -4436,189 +4455,6 @@ final class AppState {
             try meetingAudioWriters?.appendTrack(track, chunk: chunk)
         } catch {
             statusMessage = "会议分轨音频保存失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func flushLiveChunkAccumulator() {
-        for transcribableChunk in liveChunkAccumulator.flushAll() {
-            enqueueLiveTranscriptionChunk(transcribableChunk)
-        }
-    }
-
-    private func enqueueLiveTranscriptionChunk(_ chunk: AudioChunk) {
-        guard let meetingID = activeRecordingMeetingID else {
-            return
-        }
-        var timelineChunk = chunk
-        timelineChunk.startMs += liveRecordingOffsetMs
-        timelineChunk.endMs += liveRecordingOffsetMs
-        pendingTranscriptionWriteCounts[meetingID, default: 0] += 1
-        Task {
-            defer {
-                pendingTranscriptionWriteCounts[meetingID, default: 1] -= 1
-                if pendingTranscriptionWriteCounts[meetingID] == 0 {
-                    pendingTranscriptionWriteCounts[meetingID] = nil
-                }
-            }
-            do {
-                guard let pendingTranscriptionQueue else {
-                    throw PendingTranscriptionQueueError.invalidConfiguration
-                }
-                _ = try await pendingTranscriptionQueue.enqueue(
-                    meetingID: meetingID,
-                    chunk: timelineChunk
-                )
-                startPendingTranscriptionWorker(meetingID: meetingID)
-            } catch {
-                unresolvedTranscriptionCounts[meetingID, default: 0] += 1
-                if selectedMeetingID == meetingID {
-                    statusMessage = "实时转写片段保存失败：\(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    private func startPendingTranscriptionWorker(meetingID: Meeting.ID) {
-        guard pendingTranscriptionWorkers[meetingID] == nil else {
-            return
-        }
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.runPendingTranscriptionWorker(meetingID: meetingID)
-            self.pendingTranscriptionWorkers[meetingID] = nil
-            await self.finishRecoveredTranscriptionIfNeeded(meetingID: meetingID)
-        }
-        pendingTranscriptionWorkers[meetingID] = task
-    }
-
-    private func runPendingTranscriptionWorker(meetingID: Meeting.ID) async {
-        guard let pendingTranscriptionQueue else {
-            unresolvedTranscriptionCounts[meetingID, default: 0] += 1
-            return
-        }
-
-        while !Task.isCancelled {
-            let item: PendingTranscriptionItem
-            do {
-                guard let next = try await pendingTranscriptionQueue.next(meetingID: meetingID) else {
-                    break
-                }
-                item = next
-            } catch {
-                let records = await pendingTranscriptionQueue.pendingRecords(meetingID: meetingID)
-                unresolvedTranscriptionCounts[meetingID] = max(1, records.count)
-                markPendingTranscriptionBlocked(
-                    meetingID: meetingID,
-                    message: "待转写音频恢复失败：\(error.localizedDescription)"
-                )
-                break
-            }
-
-            if Self.isNearSilentChunk(item.chunk) {
-                do {
-                    try await pendingTranscriptionQueue.markSilent(id: item.record.id)
-                } catch {
-                    let records = await pendingTranscriptionQueue.pendingRecords(meetingID: meetingID)
-                    unresolvedTranscriptionCounts[meetingID] = max(1, records.count)
-                    markPendingTranscriptionBlocked(
-                        meetingID: meetingID,
-                        message: "静音片段清理失败，待识别音频已保留：\(error.localizedDescription)"
-                    )
-                    break
-                }
-                continue
-            }
-
-            guard let asrSource = defaultModelSource(type: .asr),
-                  asrSource.baseURL.hasPrefix("mock://") || !asrSource.baseURL.contains("example.com") else {
-                let shouldContinue = await recordPendingTranscriptionFailure(
-                    item: item,
-                    queue: pendingTranscriptionQueue,
-                    message: "未配置可用的默认 ASR。"
-                )
-                if !shouldContinue { break }
-                continue
-            }
-
-            do {
-                let asr = try await transcribeRecordingChunk(item.chunk, using: asrSource)
-                guard !asr.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    let shouldContinue = await recordPendingTranscriptionFailure(
-                        item: item,
-                        queue: pendingTranscriptionQueue,
-                        message: "ASR 未返回文字。"
-                    )
-                    if !shouldContinue { break }
-                    continue
-                }
-                let segment = try appendASRSegment(
-                    asr,
-                    meetingID: meetingID,
-                    sequence: item.chunk.sequence,
-                    speaker: disabledSpeakerResolution()
-                )
-                try await pendingTranscriptionQueue.markSucceeded(id: item.record.id)
-                unresolvedTranscriptionCounts[meetingID] = 0
-                if selectedMeetingID == meetingID {
-                    statusMessage = "已处理实时音频片段：\(segment.rawText)"
-                }
-            } catch {
-                let shouldContinue = await recordPendingTranscriptionFailure(
-                    item: item,
-                    queue: pendingTranscriptionQueue,
-                    message: errorDescription(from: error),
-                    allowRetry: Self.shouldAutomaticallyRetryASR(after: error)
-                )
-                if !shouldContinue { break }
-            }
-        }
-    }
-
-    private func recordPendingTranscriptionFailure(
-        item: PendingTranscriptionItem,
-        queue: PendingTranscriptionQueue,
-        message: String,
-        allowRetry: Bool = true
-    ) async -> Bool {
-        do {
-            let disposition = try await queue.markFailed(
-                id: item.record.id,
-                allowRetry: allowRetry
-            )
-            switch disposition {
-            case .retryable(let attemptCount):
-                if selectedMeetingID == item.record.meetingID {
-                    statusMessage = "实时转写失败，正在重试（\(attemptCount)/\(PendingTranscriptionQueue.defaultMaximumAttempts)）：\(message)"
-                }
-                try? await Task.sleep(for: .milliseconds(400 * attemptCount))
-                return true
-            case .exhausted:
-                let records = await queue.pendingRecords(meetingID: item.record.meetingID)
-                unresolvedTranscriptionCounts[item.record.meetingID] = records.count
-                let failureSummary = allowRetry ? "实时转写连续失败" : "实时转写已暂停自动重试"
-                markPendingTranscriptionBlocked(
-                    meetingID: item.record.meetingID,
-                    message: "\(failureSummary)，待识别音频已保留：\(message)"
-                )
-                return false
-            }
-        } catch {
-            unresolvedTranscriptionCounts[item.record.meetingID, default: 0] += 1
-            markPendingTranscriptionBlocked(
-                meetingID: item.record.meetingID,
-                message: "待转写音频状态保存失败：\(error.localizedDescription)"
-            )
-            return false
-        }
-    }
-
-    private func markPendingTranscriptionBlocked(meetingID: Meeting.ID, message: String) {
-        postprocessingMeetingIDs.remove(meetingID)
-        updateMeeting(id: meetingID) { meeting in
-            meeting.status = .failed
-        }
-        if selectedMeetingID == meetingID {
-            statusMessage = message
         }
     }
 
@@ -4738,43 +4574,6 @@ final class AppState {
         }
     }
 
-    private func warmUpRealtimeModels() async throws {
-        if let warmUp = recordingDependencies.warmUp { try await warmUp(); return }
-        let asrSource: ModelSource
-        do {
-            asrSource = try RealtimeASRWarmupPreflight.validate(asr: defaultModelSource(type: .asr))
-        } catch {
-            switch error {
-            case RealtimeModelWarmupError.missingASR,
-                 RealtimeModelWarmupError.invalidASRBaseURL:
-                throw RecordingStartupError.asrWarmup(errorDescription(from: error))
-            default:
-                throw RecordingStartupError.asrWarmup(error.localizedDescription)
-            }
-        }
-
-        let warmupChunk = AudioChunk(
-            sequence: 0,
-            startMs: 0,
-            endMs: 300,
-            samples: Array(repeating: 0, count: 4_800),
-            format: AudioFormatDescription(sampleRate: 16_000, channels: 1)
-        )
-
-        do {
-            if asrSource.baseURL.hasPrefix("mock://") {
-                _ = try await MockASRClient(text: "").transcribe(chunk: warmupChunk)
-            } else {
-                    _ = try await OpenAICompatibleASRClient(
-                        source: asrSource,
-                        uploader: URLSessionDataUploader(session: HTTPSessionFactory.asr())
-                    ).transcribe(chunk: warmupChunk)
-            }
-        } catch {
-            throw RecordingStartupError.asrWarmup(error.localizedDescription)
-        }
-    }
-
     private func errorDescription(from error: Error) -> String {
         if let captureError = error as? AudioCaptureError {
             return captureError.displayMessage
@@ -4820,54 +4619,20 @@ final class AppState {
         meetingAudioWriters = nil
     }
 
-    private func waitForPendingTranscriptionWrites(meetingID: Meeting.ID) async {
-        while pendingTranscriptionWriteCounts[meetingID, default: 0] > 0 {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
-    private func waitForPendingLiveTranscription(meetingID: Meeting.ID) async {
-        while pendingTranscriptionWriteCounts[meetingID, default: 0] > 0
-            || pendingTranscriptionWorkers[meetingID] != nil {
-            try? await Task.sleep(for: .milliseconds(200))
-        }
-        guard let pendingTranscriptionQueue else {
-            unresolvedTranscriptionCounts[meetingID, default: 0] += 1
-            return
-        }
-        let records = await pendingTranscriptionQueue.pendingRecords(meetingID: meetingID)
-        unresolvedTranscriptionCounts[meetingID] = records.count
-    }
-
-    private func finishRecoveredTranscriptionIfNeeded(meetingID: Meeting.ID) async {
-        guard activeRecordingMeetingID != meetingID,
-              recordingFinalizationTasks[meetingID] == nil,
-              pendingTranscriptionWriteCounts[meetingID, default: 0] == 0,
-              let pendingTranscriptionQueue,
-              await pendingTranscriptionQueue.isDrained(meetingID: meetingID),
-              let meeting = meetings.first(where: { $0.id == meetingID }),
-              meeting.endedAt != nil,
-              meeting.status == .processing || meeting.status == .failed else {
-            return
-        }
-        unresolvedTranscriptionCounts[meetingID] = 0
-        startPostprocessing(meetingID: meetingID)
-    }
-
     private func suspendPendingTranscriptionsAfterRestart() async {
         guard let pendingTranscriptionQueue else { return }
         let records = await pendingTranscriptionQueue.pendingRecords()
         for meetingID in Set(records.map(\.meetingID)) where meetings.contains(where: { $0.id == meetingID }) {
             let pendingCount = records.lazy.filter { $0.meetingID == meetingID }.count
-            unresolvedTranscriptionCounts[meetingID] = pendingCount
             postprocessingMeetingIDs.remove(meetingID)
+            postprocessingPhaseByMeeting.removeValue(forKey: meetingID)
             recentlyCompletedMeetingIDs.remove(meetingID)
             updateMeeting(id: meetingID) { meeting in
                 meeting.status = .failed
             }
             _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
             if selectedMeetingID == meetingID {
-                statusMessage = "发现 \(pendingCount) 个上次遗留的待转写片段，已暂停自动恢复，避免占用模型服务。"
+                statusMessage = "发现 \(pendingCount) 个历史遗留的待转写片段，已暂停自动恢复；可直接点击“重新转写”对完整录音进行一次性转写。"
             }
         }
     }
@@ -4991,54 +4756,67 @@ final class AppState {
     }
 
     func finalizeStoppedMeeting(meetingID: Meeting.ID) {
-        let unresolvedCount = unresolvedTranscriptionCounts[meetingID, default: 0]
-        if unresolvedCount > 0 {
-            postprocessingMeetingIDs.remove(meetingID)
-            _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
-            updateMeeting(id: meetingID) { meeting in
-                meeting.status = .failed
-            }
-            if selectedMeetingID == meetingID {
-                statusMessage = "录音已保存，但有 \(unresolvedCount) 个实时片段未完成转写；已保留待恢复数据，不会生成会议纪要。"
-            }
-            return
-        }
         startPostprocessing(meetingID: meetingID)
     }
 
+    private func shouldTranscribeRecordedAudioBeforeMinutes(for meeting: Meeting) -> Bool {
+        guard meeting.captureSource != .imported else {
+            return false
+        }
+        guard segmentsByMeeting[meeting.id, default: []].isEmpty else {
+            return false
+        }
+        return !FinalTrackTranscriptionPlan.inputs(for: meeting).isEmpty
+    }
+
     func startPostprocessing(meetingID: Meeting.ID) {
-        guard meetings.contains(where: { $0.id == meetingID }),
+        guard let meeting = meetings.first(where: { $0.id == meetingID }),
               postprocessingTasks[meetingID] == nil else {
             return
         }
         guard pendingPostprocessRecoveryMeetingIDs.contains(meetingID)
                 || setPostprocessRecoveryPending(true, meetingID: meetingID) else {
             postprocessingMeetingIDs.remove(meetingID)
+            postprocessingPhaseByMeeting.removeValue(forKey: meetingID)
             updateMeeting(id: meetingID) { meeting in
                 meeting.status = .failed
             }
             if selectedMeetingID == meetingID {
-                statusMessage = "会议纪要生成未启动：无法保存恢复状态。"
+                statusMessage = "会后处理未启动：无法保存恢复状态。"
             }
             return
         }
 
+        let needsAudioTranscription = shouldTranscribeRecordedAudioBeforeMinutes(for: meeting)
         updateMeeting(id: meetingID) { meeting in
             meeting.status = .processing
         }
         postprocessingMeetingIDs.insert(meetingID)
+        postprocessingPhaseByMeeting[meetingID] = needsAudioTranscription ? .transcribing : .generatingMinutes
         recentlyCompletedMeetingIDs.remove(meetingID)
-        let queuedModelName = defaultModelSource(type: .agent).flatMap { $0.selectedModel ?? $0.name } ?? "未配置"
-        appendDebugLog(
-            category: "纪要",
-            message: "自动纪要生成已加入队列：模型=\(queuedModelName)；等待转写完成后生成。",
-            meetingID: meetingID
-        )
-        if selectedMeetingID == meetingID {
-            let sourceMessage = meetings.first(where: { $0.id == meetingID })?.captureSource == .imported
-                ? "转写记录已导入"
-                : "录音已保存"
-            statusMessage = "\(sourceMessage)，会议纪要已加入生成队列，将按顺序生成并更新标题。"
+        if needsAudioTranscription {
+            let asrModelName = defaultModelSource(type: .asr).flatMap { $0.selectedModel ?? $0.name } ?? "未配置"
+            appendDebugLog(
+                category: "转写",
+                message: "会后一次性转写已加入队列：模型=\(asrModelName)；转写完成后将自动生成会议纪要。",
+                meetingID: meetingID
+            )
+            if selectedMeetingID == meetingID {
+                statusMessage = "录音已保存，正在一次性转写完整录音，完成后将自动生成会议纪要。"
+            }
+        } else {
+            let queuedModelName = defaultModelSource(type: .agent).flatMap { $0.selectedModel ?? $0.name } ?? "未配置"
+            appendDebugLog(
+                category: "纪要",
+                message: "自动纪要生成已加入队列：模型=\(queuedModelName)。",
+                meetingID: meetingID
+            )
+            if selectedMeetingID == meetingID {
+                let sourceMessage = meeting.captureSource == .imported
+                    ? "转写记录已导入"
+                    : "录音已保存"
+                statusMessage = "\(sourceMessage)，会议纪要已加入生成队列，将按顺序生成并更新标题。"
+            }
         }
 
         let task = Task { [weak self] in
@@ -5050,7 +4828,7 @@ final class AppState {
     }
 
     func waitForPostprocessing(meetingID: Meeting.ID) async {
-        while postprocessingTasks[meetingID] != nil || recordingFinalizationTasks[meetingID] != nil {
+        while postprocessingTasks[meetingID] != nil {
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
@@ -5133,6 +4911,7 @@ final class AppState {
     private func finishPostprocessing(meetingID: Meeting.ID, completed: Bool) {
         postprocessingTasks[meetingID] = nil
         postprocessingMeetingIDs.remove(meetingID)
+        postprocessingPhaseByMeeting.removeValue(forKey: meetingID)
         guard completed,
               meetings.contains(where: { $0.id == meetingID }) else {
             return
@@ -5143,6 +4922,69 @@ final class AppState {
 
     @discardableResult
     private func runPostprocess(meetingID: Meeting.ID) async -> Bool {
+        guard let initialMeeting = meetings.first(where: { $0.id == meetingID }) else {
+            return false
+        }
+
+        if shouldTranscribeRecordedAudioBeforeMinutes(for: initialMeeting) {
+            postprocessingPhaseByMeeting[meetingID] = .transcribing
+            guard let asrSource = defaultModelSource(type: .asr),
+                  asrSource.baseURL.hasPrefix("mock://") || !asrSource.baseURL.contains("example.com") else {
+                appendDebugLog(
+                    category: "转写",
+                    message: "会后一次性转写未执行：阶段=模型配置；失败原因=未配置可用转写模型。",
+                    meetingID: meetingID
+                )
+                updateMeeting(id: meetingID) {
+                    $0.status = .failed
+                    $0.minutesGenerationError = nil
+                }
+                _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
+                if selectedMeetingID == meetingID {
+                    statusMessage = "录音已保存，但未配置可用的默认转写模型；请配置转写模型后点击“重新转写”。"
+                    refreshExportPreview()
+                }
+                return false
+            }
+
+            let transcriptionOutcome = await transcribeFullRecording(
+                meetingID: meetingID,
+                asrSource: asrSource,
+                mode: "会后自动转写"
+            )
+            switch transcriptionOutcome {
+            case .succeeded(let segmentCount):
+                postprocessingPhaseByMeeting[meetingID] = .generatingMinutes
+                if selectedMeetingID == meetingID {
+                    statusMessage = "完整录音转写完成（共 \(segmentCount) 段），正在生成会议纪要并更新标题。"
+                }
+            case .emptyAudio:
+                updateMeeting(id: meetingID) {
+                    $0.status = .done
+                    $0.minutesGenerationError = nil
+                }
+                if selectedMeetingID == meetingID {
+                    statusMessage = "录音时长为 0，没有可转写的内容，未生成会议纪要。"
+                    refreshExportPreview()
+                }
+                return true
+            case .cancelled:
+                return false
+            case .failed(let message):
+                updateMeeting(id: meetingID) {
+                    $0.status = .failed
+                    $0.minutesGenerationError = nil
+                }
+                _ = setPostprocessRecoveryPending(false, meetingID: meetingID)
+                if selectedMeetingID == meetingID {
+                    statusMessage = "录音已保存，但会后转写失败：\(message) 可稍后点击“重新转写”。"
+                    refreshExportPreview()
+                }
+                return false
+            }
+        }
+
+        postprocessingPhaseByMeeting[meetingID] = .generatingMinutes
         guard let meeting = meetings.first(where: { $0.id == meetingID }) else {
             return false
         }
@@ -5828,6 +5670,9 @@ final class AppState {
             return "会议已归档，请先恢复后再编辑。"
         }
         if isMeetingMinutesActive(meetingID) {
+            if postprocessingPhaseByMeeting[meetingID] == .transcribing {
+                return "正在一次性转写完整录音，请等待完成后再编辑。"
+            }
             return "会议纪要正在排队或生成，请等待完成后再编辑。"
         }
         if activeRecordingMeetingID == meetingID {
