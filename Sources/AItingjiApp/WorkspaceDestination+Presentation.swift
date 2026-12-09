@@ -1,0 +1,49 @@
+import AItingjiCore
+
+extension WorkspaceDestination: Identifiable {
+    public var id: Self { self }
+
+    static let sidebarDestinations: [WorkspaceDestination] = [
+        .calendar
+    ]
+
+    static let settingsDestinations: [WorkspaceDestination] = [
+        .models,
+        .vocabulary,
+        .people,
+        .archive,
+        .debugLog
+    ]
+
+    var title: String {
+        switch self {
+        case .calendar: "会议"
+        case .workItemPool: "待办任务池"
+        case .models: "模型"
+        case .knowledgeBase: "知识库"
+        case .vocabulary: "专属词库"
+        case .people: "人员"
+        case .archive: "归档"
+        case .debugLog: "调试日志"
+        case .externalSystems: "外部系统"
+        case .settings: "设置"
+        case .meeting: "会议"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .calendar: "calendar"
+        case .workItemPool: "checklist"
+        case .models: "server.rack"
+        case .knowledgeBase: "books.vertical"
+        case .vocabulary: "character.book.closed"
+        case .people: "person.2"
+        case .archive: "archivebox"
+        case .debugLog: "ladybug"
+        case .externalSystems: "arrow.triangle.2.circlepath"
+        case .settings: "gearshape"
+        case .meeting: "waveform"
+        }
+    }
+}
